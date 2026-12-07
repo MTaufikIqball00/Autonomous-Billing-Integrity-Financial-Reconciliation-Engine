@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { KeyRound, ShieldAlert, Sliders, UserPlus, Users } from "lucide-react";
+import { Activity, Coins, Download, KeyRound, ShieldAlert, Sliders, Trash2, UserPlus, Users } from "lucide-react";
 import { api, PaginationMeta, UserSession } from "@/lib/api";
 import { StatusBadge } from "../StatusBadge";
 import { EmptyBox, PaginationBar } from "./SharedUi";
@@ -10,6 +10,8 @@ export function SettingsAdminModule({
   user,
   settings,
   users,
+  fxRates,
+  systemMetrics,
   auditLogs,
   auditPagination,
   onAuditPageChange,
@@ -20,6 +22,8 @@ export function SettingsAdminModule({
   user: UserSession;
   settings: any[];
   users: any[];
+  fxRates: any[];
+  systemMetrics?: any;
   auditLogs: any[];
   auditPagination?: PaginationMeta;
   onAuditPageChange: (offset: number) => void;
@@ -28,6 +32,7 @@ export function SettingsAdminModule({
   setBanner: (b: { type: "ok" | "err"; text: string } | null) => void;
 }) {
   const isAdmin = user.role === "admin";
+  const canManageFx = user.role === "admin" || user.role === "reviewer";
 
   // Self password rotation state
   const [currentSecret, setCurrentSecret] = useState("");
@@ -36,6 +41,13 @@ export function SettingsAdminModule({
 
   // Settings JSON editor state
   const [settingDrafts, setSettingDrafts] = useState<Record<string, string>>({});
+
+  // Verified FX rate form state
+  const [fxBase, setFxBase] = useState("USD");
+  const [fxQuote, setFxQuote] = useState("EUR");
+  const [fxRateVal, setFxRateVal] = useState("0.920000");
+  const [fxDate, setFxDate] = useState("2026-08-18");
+  const [fxSource, setFxSource] = useState("ECB_DAILY_REF");
 
   // Admin create user state
   const [newEmail, setNewEmail] = useState("");
@@ -342,13 +354,201 @@ export function SettingsAdminModule({
         </div>
       )}
 
-      {/* 4. Append-Only Audit Log */}
+      {/* 4. Verified FX Rates Registry */}
+      <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Coins className="h-4 w-4 text-indigo-400" />
+            <h3 className="text-sm font-semibold text-slate-100">
+              Verified FX Rates Registry (Zero Fabricated Conversion)
+            </h3>
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Applied strictly when base/quote currency and effective date match invoice date.
+          </span>
+        </div>
+
+        {canManageFx && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              try {
+                await api.request("/fx-rates", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    base_currency: fxBase.trim().toUpperCase(),
+                    quote_currency: fxQuote.trim().toUpperCase(),
+                    rate: fxRateVal.trim(),
+                    effective_date: fxDate,
+                    source: fxSource.trim(),
+                  }),
+                });
+                setBanner({ type: "ok", text: `Saved verified FX rate ${fxBase}/${fxQuote} for ${fxDate}.` });
+                await onRefresh();
+              } catch (err: any) {
+                setBanner({ type: "err", text: err.message });
+              }
+            }}
+            className="grid grid-cols-2 gap-2 rounded-lg border border-slate-800 bg-slate-950 p-3 sm:grid-cols-6"
+          >
+            <input
+              required
+              maxLength={3}
+              value={fxBase}
+              onChange={(e) => setFxBase(e.target.value.toUpperCase())}
+              placeholder="Base (USD)"
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs uppercase text-slate-100"
+            />
+            <input
+              required
+              maxLength={3}
+              value={fxQuote}
+              onChange={(e) => setFxQuote(e.target.value.toUpperCase())}
+              placeholder="Quote (EUR)"
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs uppercase text-slate-100"
+            />
+            <input
+              required
+              value={fxRateVal}
+              onChange={(e) => setFxRateVal(e.target.value)}
+              placeholder="Rate (0.92)"
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-slate-100"
+            />
+            <input
+              required
+              type="date"
+              value={fxDate}
+              onChange={(e) => setFxDate(e.target.value)}
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-slate-100"
+            />
+            <input
+              required
+              value={fxSource}
+              onChange={(e) => setFxSource(e.target.value)}
+              placeholder="Verified Source"
+              className="rounded border border-slate-700 bg-slate-900 px-2 py-1.5 font-mono text-xs text-slate-100"
+            />
+            <button
+              type="submit"
+              className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-indigo-500"
+            >
+              Save FX Rate
+            </button>
+          </form>
+        )}
+
+        {fxRates.length === 0 ? (
+          <EmptyBox text="No verified FX rates configured. Cross-currency invoices remain strictly flagged as CURRENCY_MISMATCH." />
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-slate-800">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-950 text-slate-400">
+                <tr>
+                  <th className="px-4 py-2">Pair</th>
+                  <th className="px-4 py-2 text-right">Verified Rate</th>
+                  <th className="px-4 py-2">Effective Date</th>
+                  <th className="px-4 py-2">Source</th>
+                  {canManageFx && <th className="px-4 py-2 text-right">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800">
+                {fxRates.map((fx) => (
+                  <tr key={fx.id}>
+                    <td className="px-4 py-2 font-mono text-indigo-300">
+                      {fx.base_currency} → {fx.quote_currency}
+                    </td>
+                    <td className="px-4 py-2 text-right font-mono tabular-nums text-emerald-300">
+                      {fx.rate}
+                    </td>
+                    <td className="px-4 py-2 font-mono text-slate-300">{fx.effective_date}</td>
+                    <td className="px-4 py-2 font-mono text-slate-400">{fx.source}</td>
+                    {canManageFx && (
+                      <td className="px-4 py-2 text-right">
+                        <button
+                          onClick={async () => {
+                            try {
+                              await api.request(`/fx-rates/${fx.id}`, { method: "DELETE" });
+                              setBanner({ type: "ok", text: "Verified FX rate deleted." });
+                              await onRefresh();
+                            } catch (err: any) {
+                              setBanner({ type: "err", text: err.message });
+                            }
+                          }}
+                          aria-label="Delete FX rate"
+                          className="rounded border border-slate-700 p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* 5. Internal System Metrics */}
+      {systemMetrics && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-indigo-400" />
+            <h3 className="text-sm font-semibold text-slate-100">Internal System & Queue Metrics</h3>
+          </div>
+          <div className="grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
+            <div className="rounded border border-slate-800 bg-slate-950 p-3">
+              <p className="text-[11px] text-slate-400">PostgreSQL Ping</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-emerald-300">
+                {systemMetrics.postgresql?.latency_ms ?? 0} ms
+              </p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-950 p-3">
+              <p className="text-[11px] text-slate-400">Queued / Dead-Letter Jobs</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-slate-100">
+                {systemMetrics.processing_jobs?.queued ?? 0} /{" "}
+                <span className="text-rose-300">{systemMetrics.processing_jobs?.dead_letter ?? 0}</span>
+              </p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-950 p-3">
+              <p className="text-[11px] text-slate-400">Agent Runs (Avg Latency)</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-indigo-300">
+                {systemMetrics.agent_runs?.total ?? 0} ({systemMetrics.agent_runs?.avg_duration_ms ?? 0} ms)
+              </p>
+            </div>
+            <div className="rounded border border-slate-800 bg-slate-950 p-3">
+              <p className="text-[11px] text-slate-400">Alert Webhook</p>
+              <p className="mt-1 font-mono text-sm font-semibold text-slate-200">
+                {systemMetrics.alert_webhook_configured ? "Configured" : "Disabled"}
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 6. Append-Only Audit Log */}
       <div className="rounded-xl border border-slate-800 bg-slate-900 overflow-hidden">
-        <div className="border-b border-slate-800 px-5 py-3">
-          <h3 className="text-sm font-semibold text-slate-100">Append-Only Audit Log</h3>
-          <p className="text-[11px] text-slate-400">
-            Cryptographically ordered record of authentication, document, review, and configuration events.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-5 py-3">
+          <div>
+            <h3 className="text-sm font-semibold text-slate-100">Append-Only Audit Log</h3>
+            <p className="text-[11px] text-slate-400">
+              Cryptographically ordered record of authentication, document, review, and configuration events.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => api.downloadAuditLogs("csv")}
+              className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" /> Export CSV
+            </button>
+            <button
+              onClick={() => api.downloadAuditLogs("json")}
+              className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-1 text-xs text-indigo-200 hover:bg-indigo-500/25"
+            >
+              <Download className="h-3.5 w-3.5" /> Export JSON
+            </button>
+          </div>
         </div>
         {auditLogs.length === 0 ? (
           <div className="p-8">

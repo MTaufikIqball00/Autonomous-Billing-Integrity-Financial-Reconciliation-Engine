@@ -23,6 +23,7 @@ pub struct AppConfig {
     pub ai_provider: String,
     pub enable_external_ai: bool,
     pub redact_before_external_ai: bool,
+    pub alert_webhook_url: Option<String>,
 }
 
 impl AppConfig {
@@ -103,6 +104,7 @@ impl AppConfig {
         let redact_before_external_ai = std::env::var("REDACT_BEFORE_EXTERNAL_AI")
             .map(|v| !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let alert_webhook_url = opt_env("ALERT_WEBHOOK_URL");
 
         Ok(Self {
             backend_host,
@@ -125,6 +127,7 @@ impl AppConfig {
             ai_provider,
             enable_external_ai,
             redact_before_external_ai,
+            alert_webhook_url,
         })
     }
 }

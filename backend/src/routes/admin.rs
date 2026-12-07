@@ -80,7 +80,7 @@ pub async fn dashboard_overview(
           COUNT(*) FILTER (WHERE classification_type IN ('confirmed_rule_violation','exact_duplicate')) AS confirmed,
           COUNT(*) FILTER (WHERE classification_type IN ('potential_anomaly','probable_duplicate')) AS potential,
           COUNT(*) FILTER (WHERE classification_type = 'unresolved_discrepancy') AS unresolved,
-          COUNT(*) FILTER (WHERE reviewer_status = 'pending') AS pending_review
+          COUNT(*) FILTER (WHERE reviewer_status IN ('pending', 'pending_second_approval')) AS pending_review
         FROM anomaly_findings
         "#,
     )
@@ -539,4 +539,353 @@ pub async fn load_synthetic_fixtures_handler(
         )
         .await;
     Ok(Json(serde_json::to_value(summary).unwrap()))
+}
+
+pub async fn export_audit_logs(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Query(q): Query<ExportQuery>,
+) -> AppResult<impl IntoResponse> {
+    require_permission(&claims, "audit:read")?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT a.id, a.actor_role, a.action, a.resource_type, a.resource_id, a.details, a.created_at, u.email AS actor_email
+        FROM audit_logs a
+        LEFT JOIN users u ON u.id = a.actor_user_id
+        ORDER BY a.created_at DESC
+        LIMIT 5000
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let logs: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<i64, _>("id"),
+                "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at").to_rfc3339(),
+                "actor_email": r.get::<Option<String>, _>("actor_email"),
+                "actor_role": r.get::<Option<String>, _>("actor_role"),
+                "action": r.get::<String, _>("action"),
+                "resource_type": r.get::<String, _>("resource_type"),
+                "resource_id": r.get::<Option<String>, _>("resource_id"),
+                "details": r.get::<serde_json::Value, _>("details"),
+            })
+        })
+        .collect();
+
+    let (bytes, content_type, ext) = match q.format.to_ascii_lowercase().as_str() {
+        "json" => (
+            serde_json::to_vec_pretty(&serde_json::json!({ "audit_logs": logs }))
+                .map_err(|e| AppError::Internal(format!("Audit JSON serialize error: {}", e)))?,
+            "application/json; charset=utf-8",
+            "json",
+        ),
+        "csv" => {
+            let mut wtr = csv::Writer::from_writer(vec![]);
+            wtr.write_record([
+                "id",
+                "created_at",
+                "actor_email",
+                "actor_role",
+                "action",
+                "resource_type",
+                "resource_id",
+                "details",
+            ])
+            .map_err(|e| AppError::Internal(format!("CSV header error: {}", e)))?;
+            for item in &logs {
+                wtr.write_record([
+                    crate::reporting::sanitize_csv_cell(&item["id"].to_string()),
+                    crate::reporting::sanitize_csv_cell(item["created_at"].as_str().unwrap_or("")),
+                    crate::reporting::sanitize_csv_cell(item["actor_email"].as_str().unwrap_or("system")),
+                    crate::reporting::sanitize_csv_cell(item["actor_role"].as_str().unwrap_or("")),
+                    crate::reporting::sanitize_csv_cell(item["action"].as_str().unwrap_or("")),
+                    crate::reporting::sanitize_csv_cell(item["resource_type"].as_str().unwrap_or("")),
+                    crate::reporting::sanitize_csv_cell(item["resource_id"].as_str().unwrap_or("")),
+                    crate::reporting::sanitize_csv_cell(&item["details"].to_string()),
+                ])
+                .map_err(|e| AppError::Internal(format!("CSV row error: {}", e)))?;
+            }
+            let buf = wtr
+                .into_inner()
+                .map_err(|e| AppError::Internal(format!("CSV flush error: {}", e)))?;
+            (buf, "text/csv; charset=utf-8", "csv")
+        }
+        _ => return Err(AppError::BadRequest("Supported formats: csv, json.".into())),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"abifr-audit-logs.{}\"", ext)).unwrap(),
+    );
+    Ok((headers, bytes))
+}
+
+pub async fn list_fx_rates(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+) -> AppResult<Json<serde_json::Value>> {
+    require_permission(&claims, "documents:read")?;
+    let rows = sqlx::query(
+        r#"
+        SELECT id, base_currency, quote_currency, rate, effective_date, source, reference_note, created_at
+        FROM verified_fx_rates
+        ORDER BY effective_date DESC, base_currency ASC, quote_currency ASC
+        LIMIT 200
+        "#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let fx_rates: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<Uuid, _>("id"),
+                "base_currency": r.get::<String, _>("base_currency"),
+                "quote_currency": r.get::<String, _>("quote_currency"),
+                "rate": r.get::<Decimal, _>("rate"),
+                "effective_date": r.get::<NaiveDate, _>("effective_date"),
+                "source": r.get::<String, _>("source"),
+                "reference_note": r.get::<Option<String>, _>("reference_note"),
+                "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at")
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "fx_rates": fx_rates })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateFxRateRequest {
+    pub base_currency: String,
+    pub quote_currency: String,
+    pub rate: Decimal,
+    pub effective_date: NaiveDate,
+    pub source: String,
+    pub reference_note: Option<String>,
+}
+
+pub async fn create_fx_rate(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Json(req): Json<CreateFxRateRequest>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    require_permission(&claims, "findings:review")?;
+    let base = req.base_currency.trim().to_ascii_uppercase();
+    let quote = req.quote_currency.trim().to_ascii_uppercase();
+    if base.len() != 3 || quote.len() != 3 || base == quote {
+        return Err(AppError::BadRequest(
+            "Provide distinct 3-letter ISO-4217 base and quote currencies.".into(),
+        ));
+    }
+    if req.rate <= Decimal::ZERO {
+        return Err(AppError::BadRequest("FX rate must be strictly positive.".into()));
+    }
+    let source = req.source.trim();
+    if source.is_empty() {
+        return Err(AppError::BadRequest(
+            "Verified FX source reference is required.".into(),
+        ));
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        r#"
+        INSERT INTO verified_fx_rates (base_currency, quote_currency, rate, effective_date, source, reference_note, created_by)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)
+        ON CONFLICT (base_currency, quote_currency, effective_date)
+        DO UPDATE SET rate = EXCLUDED.rate, source = EXCLUDED.source, reference_note = EXCLUDED.reference_note, created_by = EXCLUDED.created_by
+        RETURNING id
+        "#,
+    )
+    .bind(&base)
+    .bind(&quote)
+    .bind(req.rate)
+    .bind(req.effective_date)
+    .bind(source)
+    .bind(&req.reference_note)
+    .bind(claims.sub)
+    .fetch_one(&state.db)
+    .await?;
+
+    state
+        .log_audit(
+            Some(claims.sub),
+            Some(&claims.role),
+            "fx_rate.upserted",
+            "verified_fx_rate",
+            Some(&id.to_string()),
+            serde_json::json!({ "base": base, "quote": quote, "rate": req.rate, "effective_date": req.effective_date, "source": source }),
+        )
+        .await;
+
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
+}
+
+pub async fn delete_fx_rate(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    require_permission(&claims, "findings:review")?;
+    let fx_id = parse_uuid(&id, "fx_rate_id")?;
+    sqlx::query("DELETE FROM verified_fx_rates WHERE id = $1")
+        .bind(fx_id)
+        .execute(&state.db)
+        .await?;
+    state
+        .log_audit(
+            Some(claims.sub),
+            Some(&claims.role),
+            "fx_rate.deleted",
+            "verified_fx_rate",
+            Some(&fx_id.to_string()),
+            serde_json::json!({}),
+        )
+        .await;
+    Ok(Json(serde_json::json!({ "status": "deleted", "id": fx_id })))
+}
+
+pub async fn list_processing_jobs(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Query(pg): Query<PaginationQuery>,
+) -> AppResult<Json<serde_json::Value>> {
+    require_permission(&claims, "documents:read")?;
+    let (limit, offset) = pg.resolve();
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM processing_jobs")
+        .fetch_one(&state.db)
+        .await?;
+
+    let summary_row = sqlx::query(
+        r#"
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'queued') AS queued,
+          COUNT(*) FILTER (WHERE status = 'running') AS running,
+          COUNT(*) FILTER (WHERE status = 'completed') AS completed,
+          COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+          COUNT(*) FILTER (WHERE status = 'dead_letter') AS dead_letter
+        FROM processing_jobs
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT id, job_type, target_id, status, attempts, max_attempts, last_error,
+               locked_at, completed_at, created_at, updated_at
+        FROM processing_jobs
+        ORDER BY created_at DESC
+        LIMIT $1 OFFSET $2
+        "#,
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await?;
+
+    let jobs: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.get::<Uuid, _>("id"),
+                "job_type": r.get::<String, _>("job_type"),
+                "target_id": r.get::<Uuid, _>("target_id"),
+                "status": r.get::<String, _>("status"),
+                "attempts": r.get::<i32, _>("attempts"),
+                "max_attempts": r.get::<i32, _>("max_attempts"),
+                "last_error": r.get::<Option<String>, _>("last_error"),
+                "locked_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("locked_at"),
+                "completed_at": r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("completed_at"),
+                "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                "updated_at": r.get::<chrono::DateTime<chrono::Utc>, _>("updated_at")
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "jobs": jobs,
+        "summary": {
+            "queued": summary_row.get::<i64, _>("queued"),
+            "running": summary_row.get::<i64, _>("running"),
+            "completed": summary_row.get::<i64, _>("completed"),
+            "failed": summary_row.get::<i64, _>("failed"),
+            "dead_letter": summary_row.get::<i64, _>("dead_letter")
+        },
+        "pagination": pagination_json(total, limit, offset)
+    })))
+}
+
+pub async fn get_system_metrics(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+) -> AppResult<Json<serde_json::Value>> {
+    require_permission(&claims, "audit:read")?;
+
+    let t0 = std::time::Instant::now();
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok();
+    let db_latency_ms = t0.elapsed().as_millis() as u64;
+
+    let job_stats = sqlx::query(
+        r#"
+        SELECT
+          COUNT(*) FILTER (WHERE status = 'queued') AS queued,
+          COUNT(*) FILTER (WHERE status = 'running') AS running,
+          COUNT(*) FILTER (WHERE status = 'completed') AS completed,
+          COUNT(*) FILTER (WHERE status = 'failed') AS failed,
+          COUNT(*) FILTER (WHERE status = 'dead_letter') AS dead_letter,
+          COUNT(*) FILTER (WHERE status = 'running' AND locked_at < NOW() - INTERVAL '5 minutes') AS stale_locks,
+          COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'queued')))::bigint, 0) AS oldest_queued_age_secs
+        FROM processing_jobs
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let agent_stats = sqlx::query(
+        r#"
+        SELECT
+          COUNT(*) AS total,
+          COUNT(*) FILTER (WHERE status = 'failed') AS failed_count,
+          COALESCE(ROUND(AVG(duration_ms))::bigint, 0) AS avg_duration_ms,
+          COALESCE(MAX(duration_ms)::bigint, 0) AS max_duration_ms
+        FROM agent_runs
+        "#,
+    )
+    .fetch_one(&state.db)
+    .await?;
+
+    let doc_intel = state.doc_intel.health().await;
+
+    Ok(Json(serde_json::json!({
+        "postgresql": {
+            "connected": db_ok,
+            "latency_ms": db_latency_ms
+        },
+        "doc_intel": doc_intel,
+        "processing_jobs": {
+            "queued": job_stats.get::<i64, _>("queued"),
+            "running": job_stats.get::<i64, _>("running"),
+            "completed": job_stats.get::<i64, _>("completed"),
+            "failed": job_stats.get::<i64, _>("failed"),
+            "dead_letter": job_stats.get::<i64, _>("dead_letter"),
+            "stale_running_locks": job_stats.get::<i64, _>("stale_locks"),
+            "oldest_queued_age_secs": job_stats.get::<i64, _>("oldest_queued_age_secs")
+        },
+        "agent_runs": {
+            "total": agent_stats.get::<i64, _>("total"),
+            "failed_count": agent_stats.get::<i64, _>("failed_count"),
+            "avg_duration_ms": agent_stats.get::<i64, _>("avg_duration_ms"),
+            "max_duration_ms": agent_stats.get::<i64, _>("max_duration_ms")
+        },
+        "alert_webhook_configured": state.config.alert_webhook_url.is_some()
+    })))
 }

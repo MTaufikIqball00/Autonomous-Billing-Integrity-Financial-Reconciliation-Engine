@@ -71,6 +71,7 @@ impl TestHarness {
             ai_provider: "local_deterministic".into(),
             enable_external_ai: false,
             redact_before_external_ai: true,
+            alert_webhook_url: None,
         };
 
         let db = connect_postgres(&database_url)
@@ -547,5 +548,216 @@ async fn test_http_api_security_rbac_materialization_reconciliation_and_reports(
             "export {} unexpected signature",
             fmt
         );
+    }
+
+    // 8. Batch multi-file upload, processing-jobs queue listing, and system metrics
+    let boundary = "----AbifrBatchBoundary555";
+    let mut batch_body = Vec::new();
+    for idx in 1..=2 {
+        let csv_data = format!("Description,Quantity,Unit Price,Total\nBatchItem {},1,50.00,50.00\n", idx);
+        batch_body.extend_from_slice(format!("--{}\r\n", boundary).as_bytes());
+        batch_body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"files\"; filename=\"batch_{}_{}.csv\"\r\nContent-Type: text/csv\r\n\r\n",
+                tag, idx
+            )
+            .as_bytes(),
+        );
+        batch_body.extend_from_slice(csv_data.as_bytes());
+        batch_body.extend_from_slice(b"\r\n");
+    }
+    batch_body.extend_from_slice(format!("--{}--\r\n", boundary).as_bytes());
+    let batch_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/documents/upload-batch")
+        .header(header::COOKIE, &admin_cookie)
+        .header("X-CSRF-Token", &admin_csrf)
+        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={}", boundary))
+        .body(Body::from(batch_body))
+        .unwrap();
+    let (batch_st, _, batch_bytes) = harness.send(batch_req).await;
+    let batch_json: Value = serde_json::from_slice(&batch_bytes).unwrap();
+    assert_eq!(batch_st, StatusCode::CREATED, "batch upload: {}", batch_json);
+    assert_eq!(batch_json["queued_count"], 2);
+
+    let (jobs_st, jobs_json) = harness
+        .api_json(Method::GET, "/api/v1/processing-jobs?limit=10&offset=0", (&admin_cookie, None), None)
+        .await;
+    assert_eq!(jobs_st, StatusCode::OK);
+    assert!(jobs_json["summary"]["queued"].as_i64().unwrap() >= 2);
+
+    let (met_st, met_json) = harness
+        .api_json(Method::GET, "/api/v1/system/metrics", (&aud_cookie, None), None)
+        .await;
+    assert_eq!(met_st, StatusCode::OK, "metrics: {}", met_json);
+    assert_eq!(met_json["postgresql"]["connected"], true);
+
+    // 9. Verified FX Rate CRUD + cross-currency invoice reconciliation
+    let fx_date = "2026-09-15";
+    let (fx_st, fx_json) = harness
+        .api_json(
+            Method::POST,
+            "/api/v1/fx-rates",
+            (&rev_cookie, Some(&rev_csrf)),
+            Some(json!({
+                "base_currency": "USD",
+                "quote_currency": "EUR",
+                "rate": "0.900000",
+                "effective_date": fx_date,
+                "source": "ECB_OFFICIAL_TEST"
+            })),
+        )
+        .await;
+    assert_eq!(fx_st, StatusCode::CREATED, "fx create: {}", fx_json);
+    let fx_id = fx_json["id"].as_str().unwrap().to_string();
+
+    let (fx_list_st, fx_list_json) = harness
+        .api_json(Method::GET, "/api/v1/fx-rates", (&admin_cookie, None), None)
+        .await;
+    assert_eq!(fx_list_st, StatusCode::OK);
+    assert!(fx_list_json["fx_rates"].as_array().unwrap().iter().any(|r| r["id"] == fx_id));
+
+    let (fx_inv_st, fx_inv_json) = harness
+        .api_json(
+            Method::POST,
+            "/api/v1/invoices",
+            (&admin_cookie, Some(&admin_csrf)),
+            Some(json!({
+                "invoice_number": format!("INT-FX-INV-{}", tag),
+                "vendor_id": vendor_id,
+                "invoice_date": fx_date,
+                "currency": "EUR",
+                "referenced_contract_number": contract_num,
+                "stated_subtotal": "110.00",
+                "stated_tax_total": "0",
+                "stated_total": "110.00",
+                "line_items": [{
+                    "item_code": "SKU-INT",
+                    "description": "Integration Cloud Node",
+                    "quantity": "1",
+                    "unit": "unit",
+                    "unit_price": "110.00",
+                    "stated_line_subtotal": "110.00",
+                    "stated_line_total": "110.00"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(fx_inv_st, StatusCode::CREATED, "fx invoice: {}", fx_inv_json);
+    let fx_findings = fx_inv_json["reconciliation"]["findings"].as_array().unwrap();
+    assert!(
+        !fx_findings.iter().any(|f| f["category"] == "CURRENCY_MISMATCH"),
+        "expected verified FX conversion instead of CURRENCY_MISMATCH: {}",
+        fx_inv_json
+    );
+    assert!(
+        fx_findings.iter().any(|f| f["category"] == "CONTRACT_PRICE_MISMATCH"),
+        "expected CONTRACT_PRICE_MISMATCH after verified FX conversion: {}",
+        fx_inv_json
+    );
+
+    let (fx_del_st, _) = harness
+        .api_json(
+            Method::DELETE,
+            &format!("/api/v1/fx-rates/{}", fx_id),
+            (&rev_cookie, Some(&rev_csrf)),
+            None,
+        )
+        .await;
+    assert_eq!(fx_del_st, StatusCode::OK);
+
+    // 10. Dual-Approval Matrix on CRITICAL / high-variance finding (>= 5000)
+    let (crit_inv_st, crit_inv_json) = harness
+        .api_json(
+            Method::POST,
+            "/api/v1/invoices",
+            (&admin_cookie, Some(&admin_csrf)),
+            Some(json!({
+                "invoice_number": format!("INT-CRIT-{}", tag),
+                "vendor_id": vendor_id,
+                "invoice_date": "2026-08-25",
+                "currency": "USD",
+                "referenced_contract_number": contract_num,
+                "stated_subtotal": "6200.00",
+                "stated_tax_total": "0",
+                "stated_total": "6200.00",
+                "line_items": [{
+                    "item_code": "SKU-INT",
+                    "description": "Integration Cloud Node",
+                    "quantity": "2",
+                    "unit": "unit",
+                    "unit_price": "3100.00",
+                    "stated_line_subtotal": "6200.00",
+                    "stated_line_total": "6200.00"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(crit_inv_st, StatusCode::CREATED, "crit invoice: {}", crit_inv_json);
+    let crit_inv_id = crit_inv_json["id"].as_str().unwrap();
+
+    let (crit_det_st, crit_det_json) = harness
+        .api_json(
+            Method::GET,
+            &format!("/api/v1/invoices/{}", crit_inv_id),
+            (&admin_cookie, None),
+            None,
+        )
+        .await;
+    assert_eq!(crit_det_st, StatusCode::OK);
+    let crit_finding_id = crit_det_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["severity"] == "critical")
+        .expect("expected critical finding for 6000 USD variance")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let (dup1_st, dup1_json) = harness
+        .api_json(
+            Method::POST,
+            &format!("/api/v1/findings/{}/review", crit_finding_id),
+            (&rev_cookie, Some(&rev_csrf)),
+            Some(json!({ "action": "approve", "notes": "First reviewer approval" })),
+        )
+        .await;
+    assert_eq!(dup1_st, StatusCode::OK, "1st approval: {}", dup1_json);
+    assert_eq!(dup1_json["reviewer_status"], "pending_second_approval");
+    assert_eq!(dup1_json["dual_approval_required"], true);
+
+    let (same_rev_st, _) = harness
+        .api_json(
+            Method::POST,
+            &format!("/api/v1/findings/{}/review", crit_finding_id),
+            (&rev_cookie, Some(&rev_csrf)),
+            Some(json!({ "action": "approve", "notes": "Same reviewer retry" })),
+        )
+        .await;
+    assert_eq!(same_rev_st, StatusCode::CONFLICT);
+
+    let (dup2_st, dup2_json) = harness
+        .api_json(
+            Method::POST,
+            &format!("/api/v1/findings/{}/review", crit_finding_id),
+            (&admin_cookie, Some(&admin_csrf)),
+            Some(json!({ "action": "approve", "notes": "Second distinct approver sign-off" })),
+        )
+        .await;
+    assert_eq!(dup2_st, StatusCode::OK, "2nd approval: {}", dup2_json);
+    assert_eq!(dup2_json["reviewer_status"], "approved");
+
+    // 11. Export Audit Logs (CSV & JSON)
+    for (fmt, check_str) in [("csv", "actor_email"), ("json", "audit_logs")] {
+        let log_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/v1/audit-logs/export?format={}", fmt))
+            .header(header::COOKIE, &aud_cookie)
+            .body(Body::empty())
+            .unwrap();
+        let (log_st, _, log_bytes) = harness.send(log_req).await;
+        assert_eq!(log_st, StatusCode::OK, "audit export {}", fmt);
+        assert!(String::from_utf8_lossy(&log_bytes).contains(check_str));
     }
 }

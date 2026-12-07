@@ -9,6 +9,7 @@ import { EmptyBox, PaginationBar } from "./SharedUi";
 export function DocumentsModule({
   documents,
   pagination,
+  processingJobs,
   vendors,
   canWrite,
   onRefresh,
@@ -18,6 +19,7 @@ export function DocumentsModule({
 }: {
   documents: any[];
   pagination?: PaginationMeta;
+  processingJobs?: { jobs: any[]; summary?: Record<string, number> } | null;
   vendors: any[];
   canWrite: boolean;
   onRefresh: () => Promise<void>;
@@ -27,6 +29,7 @@ export function DocumentsModule({
 }) {
   const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [uploading, setUploading] = useState(false);
+  const [batchUploading, setBatchUploading] = useState(false);
   const [selectedVendorId, setSelectedVendorId] = useState("");
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -53,6 +56,30 @@ export function DocumentsModule({
     } finally {
       setUploading(false);
       setUploadPct(null);
+      e.target.value = "";
+    }
+  };
+
+  const handleBatchUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const fileList = Array.from(e.target.files || []);
+    if (fileList.length === 0) return;
+    setBatchUploading(true);
+    setBanner(null);
+    try {
+      const res = await api.uploadDocumentsBatch(
+        fileList,
+        selectedVendorId || undefined
+      );
+      const errNote = res.errors?.length ? ` (${res.errors.length} rejected)` : "";
+      setBanner({
+        type: "ok",
+        text: `Queued ${res.queued_count} document(s) for asynchronous background processing${errNote}.`,
+      });
+      await onRefresh();
+    } catch (err: any) {
+      setBanner({ type: "err", text: err.message });
+    } finally {
+      setBatchUploading(false);
       e.target.value = "";
     }
   };
@@ -89,6 +116,18 @@ export function DocumentsModule({
                 accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.docx,.xlsx,.csv"
                 onChange={handleUpload}
                 disabled={uploading}
+                className="hidden"
+              />
+            </label>
+            <label className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-3 py-2 text-xs font-medium text-indigo-200 hover:bg-indigo-500/25">
+              <Upload className="h-4 w-4" />
+              {batchUploading ? "Queuing Batch..." : "Batch Queue Upload"}
+              <input
+                type="file"
+                multiple
+                accept=".pdf,.png,.jpg,.jpeg,.tif,.tiff,.docx,.xlsx,.csv"
+                onChange={handleBatchUpload}
+                disabled={batchUploading}
                 className="hidden"
               />
             </label>
@@ -202,6 +241,64 @@ export function DocumentsModule({
         )}
         <PaginationBar pagination={pagination} onPageChange={onPageChange} />
       </div>
+
+      {/* Asynchronous Processing Queue Panel */}
+      {processingJobs && (
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-sm font-semibold text-slate-100">Processing Job Queue</h3>
+              <p className="text-[11px] text-slate-400">
+                Asynchronous worker queue (`queued` • `running` • `completed` • `failed` • `dead_letter`).
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2 font-mono text-[11px]">
+              {Object.entries(processingJobs.summary || {}).map(([k, v]) => (
+                <span
+                  key={k}
+                  className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-slate-300"
+                >
+                  {k}: <strong className="text-indigo-300">{v}</strong>
+                </span>
+              ))}
+            </div>
+          </div>
+          {processingJobs.jobs?.length > 0 && (
+            <div className="overflow-x-auto rounded border border-slate-800">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-950 text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2">Job ID</th>
+                    <th className="px-3 py-2">Type</th>
+                    <th className="px-3 py-2">Status</th>
+                    <th className="px-3 py-2">Attempts</th>
+                    <th className="px-3 py-2">Last Error</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {processingJobs.jobs.slice(0, 10).map((j) => (
+                    <tr key={j.id}>
+                      <td className="px-3 py-1.5 font-mono text-[11px] text-slate-400">
+                        {String(j.id).slice(0, 8)}…
+                      </td>
+                      <td className="px-3 py-1.5 font-mono text-slate-200">{j.job_type}</td>
+                      <td className="px-3 py-1.5">
+                        <StatusBadge value={j.status} />
+                      </td>
+                      <td className="px-3 py-1.5 font-mono text-slate-300">
+                        {j.attempts}/{j.max_attempts ?? 3}
+                      </td>
+                      <td className="max-w-xs truncate px-3 py-1.5 font-mono text-[11px] text-rose-300">
+                        {j.last_error || "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

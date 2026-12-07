@@ -6,6 +6,7 @@ pub mod error;
 pub mod fixtures;
 pub mod materialization;
 pub mod normalization;
+pub mod notifications;
 pub mod reconciliation;
 pub mod reporting;
 pub mod routes;

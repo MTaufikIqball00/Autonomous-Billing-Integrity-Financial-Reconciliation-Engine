@@ -193,18 +193,30 @@ def main() -> None:
         assert "USD" in currencies and "EUR" in currencies
         print("[PASS] 9. Live PostgreSQL Overview verified (segregated currencies:", sorted(currencies), ", confirmed findings:", ov["findings"]["confirmed"], ")")
 
-        # 10. Human Review Action on a Finding
+        # 10. Human Review Action on a Non-Critical Finding + Dual-Approval Governance Verification
         findings = client.get(f"{api_base}/findings", headers=adm_hdr).json()["findings"]
         assert len(findings) >= 5
-        target_f = findings[0]
+        non_crit = [f for f in findings if f.get("severity") != "critical"]
+        target_f = non_crit[0] if non_crit else findings[0]
         rev = client.post(
             f"{api_base}/findings/{target_f['id']}/review",
             headers=adm_hdr,
             json={"action": "approve", "notes": "Confirmed discrepancy during E2E audit verification"},
         )
         assert rev.status_code == 200
-        assert rev.json()["reviewer_status"] == "approved"
-        print(f"[PASS] 10. Human review workflow verified on finding {target_f['id']} ({target_f['category']})")
+        assert rev.json()["reviewer_status"] in ("approved", "pending_second_approval")
+        print(f"[PASS] 10. Human review workflow verified on finding {target_f['id']} ({target_f['category']} -> {rev.json()['reviewer_status']})")
+
+        # 10b. Verify System Metrics, Processing Jobs Queue, Verified FX Rates & Audit Log Export
+        metrics_r = client.get(f"{api_base}/system/metrics", headers=adm_hdr)
+        assert metrics_r.status_code == 200 and metrics_r.json()["postgresql"]["connected"] is True
+        jobs_r = client.get(f"{api_base}/processing-jobs?limit=10&offset=0", headers=adm_hdr)
+        assert jobs_r.status_code == 200 and "summary" in jobs_r.json()
+        fx_list = client.get(f"{api_base}/fx-rates", headers=adm_hdr)
+        assert fx_list.status_code == 200
+        audit_csv = client.get(f"{api_base}/audit-logs/export?format=csv", headers=adm_hdr)
+        assert audit_csv.status_code == 200 and "actor_email" in audit_csv.text
+        print("[PASS] 10b. System metrics, processing-jobs queue, FX rates, and audit log CSV export verified")
 
         # 11. Agent Runs Recorded
         runs = client.get(f"{api_base}/agents/runs", headers=adm_hdr).json()["agent_runs"]

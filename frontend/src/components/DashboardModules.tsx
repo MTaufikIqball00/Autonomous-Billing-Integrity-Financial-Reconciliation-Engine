@@ -30,6 +30,7 @@ interface ModuleProps {
   overview: any;
   documents: any[];
   documentsPagination?: PaginationMeta;
+  processingJobs?: { jobs: any[]; summary?: Record<string, number> } | null;
   vendors: any[];
   vendorsPagination?: PaginationMeta;
   contracts: any[];
@@ -53,6 +54,8 @@ interface ModuleProps {
   externalAiEnv: boolean;
   settings: any[];
   users: any[];
+  fxRates: any[];
+  systemMetrics?: any;
   auditLogs: any[];
   auditPagination?: PaginationMeta;
   onPageChange: (tabKey: string, offset: number) => void;
@@ -70,6 +73,7 @@ export function DashboardModules(props: ModuleProps) {
     overview,
     documents,
     documentsPagination,
+    processingJobs,
     vendors,
     vendorsPagination,
     contracts,
@@ -93,6 +97,8 @@ export function DashboardModules(props: ModuleProps) {
     externalAiEnv,
     settings,
     users,
+    fxRates,
+    systemMetrics,
     auditLogs,
     auditPagination,
     onPageChange,
@@ -123,6 +129,7 @@ export function DashboardModules(props: ModuleProps) {
         <DocumentsModule
           documents={documents}
           pagination={documentsPagination}
+          processingJobs={processingJobs}
           vendors={vendors}
           canWrite={canWrite}
           onRefresh={onRefresh}
@@ -259,6 +266,8 @@ export function DashboardModules(props: ModuleProps) {
           user={user}
           settings={settings}
           users={users}
+          fxRates={fxRates}
+          systemMetrics={systemMetrics}
           auditLogs={auditLogs}
           auditPagination={auditPagination}
           onAuditPageChange={(offset) => onPageChange("settings", offset)}

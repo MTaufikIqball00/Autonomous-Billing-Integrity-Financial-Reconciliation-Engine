@@ -307,3 +307,98 @@ def test_pdf_max_pages_limit_enforced():
 
     ok_res = process_document(five_page_pdf, "pdf", max_pages=5)
     assert ok_res["page_count"] == 5
+
+
+def test_openai_multimodal_payload_and_redaction(monkeypatch):
+    import providers
+
+    monkeypatch.setenv("ENABLE_EXTERNAL_AI", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-synthetic-unit-test-only")
+    monkeypatch.setenv("OPENAI_MODEL", "gpt-4o-mini")
+    monkeypatch.setenv("REDACT_BEFORE_EXTERNAL_AI", "true")
+
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {"message": {"content": '{"document_type":"invoice","header":{"total":"100.00"}}'}}
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+        return FakeResp()
+
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+    cfg = ProviderConfig.from_env(override_provider="openai", override_model="gpt-4o-mini")
+    out = call_external_provider_if_enabled(
+        cfg,
+        "Account Number: ACCT-998877 Total: USD 100.00",
+        page_images_base64=["ZmFrZV9wbmc="],
+    )
+    assert out["document_type"] == "invoice"
+    msg_content = captured["json"]["messages"][1]["content"]
+    assert isinstance(msg_content, list)
+    assert msg_content[0]["type"] == "text"
+    assert "[REDACTED_ACCOUNT]" in msg_content[0]["text"]
+    assert msg_content[1] == {
+        "type": "image_url",
+        "image_url": {"url": "data:image/png;base64,ZmFrZV9wbmc="},
+    }
+
+
+def test_gemini_multimodal_pdf_and_deterministic_fallback(monkeypatch):
+    import providers
+
+    pdf_bytes = _make_digital_pdf(
+        [["TAX INVOICE", "Invoice Number: MM-2026-01", "Currency: USD", "Total Amount: USD 200.00"]]
+    )
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": '{"document_type":"invoice"}'}]}}]}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["headers"] = headers
+        captured["json"] = json
+        return FakeResp()
+
+    monkeypatch.setenv("ENABLE_EXTERNAL_AI", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSySyntheticMultimodalUnitTest")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setattr(providers.httpx, "post", fake_post)
+
+    res = process_document(pdf_bytes, "pdf", provider_override="gemini", model_override="gemini-2.5-flash")
+    parts = captured["json"]["contents"][0]["parts"]
+    assert any("inline_data" in p and p["inline_data"]["mime_type"] == "image/png" for p in parts)
+    assert res["structured_payload"]["external_ai_augmentation"] == {"document_type": "invoice"}
+
+    # Fallback check when ENABLE_EXTERNAL_AI is false
+    monkeypatch.setenv("ENABLE_EXTERNAL_AI", "false")
+    fb = process_document(pdf_bytes, "pdf", provider_override="gemini", model_override="gemini-2.5-flash")
+    assert fb["structured_payload"]["header"]["document_number"] == "MM-2026-01"
+    assert fb["structured_payload"]["external_ai_augmentation"] is None
+    assert "ENABLE_EXTERNAL_AI is false" in (fb["provider_error"] or "")
+
+
+def test_process_batch_documents_mixed_valid_and_invalid():
+    from extractor import process_batch_documents
+
+    batch = [
+        {"filename": "ok1.csv", "file_bytes": b"Description,Quantity,Unit Price,Total\nItem A,2,50.00,100.00\n", "extension": "csv"},
+        {"filename": "corrupt.pdf", "file_bytes": b"not-a-pdf", "extension": "pdf"},
+        {"filename": "ok2.csv", "file_bytes": b"Description,Quantity,Unit Price,Total\nItem B,1,75.00,75.00\n", "extension": "csv"},
+    ]
+    outcomes = process_batch_documents(batch)
+    assert [o["status"] for o in outcomes] == ["ok", "error", "ok"]
+    assert outcomes[0]["result"]["extraction_method"] == "csv_parser"
+    assert outcomes[1]["filename"] == "corrupt.pdf"

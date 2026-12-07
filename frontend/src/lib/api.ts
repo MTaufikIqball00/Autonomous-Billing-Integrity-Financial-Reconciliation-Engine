@@ -174,6 +174,78 @@ class ApiClient {
     a.remove();
     URL.revokeObjectURL(url);
   }
+
+  async uploadDocumentsBatch(files: File[], vendorId?: string): Promise<any> {
+    if (this.demoMode) {
+      return Promise.reject(
+        new Error(
+          "[Demo Mode] Batch file OCR & PostgreSQL job queuing require the local Rust + RapidOCR backend."
+        )
+      );
+    }
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f));
+    if (vendorId) form.append("vendor_id", vendorId);
+    const res = await fetch(`${API_BASE}/documents/upload-batch`, {
+      method: "POST",
+      credentials: "include",
+      headers: this.headers(),
+      body: form,
+    });
+    if (!res.ok) {
+      let msg = `Batch upload failed (${res.status})`;
+      try {
+        const err = await res.json();
+        msg = err.message || err.error || msg;
+      } catch {
+        // ignore parse failure
+      }
+      throw new Error(msg);
+    }
+    return res.json();
+  }
+
+  async downloadAuditLogs(format: "csv" | "json") {
+    if (this.demoMode) {
+      const content =
+        format === "csv"
+          ? [
+              "id,created_at,actor_email,actor_role,action,resource_type,resource_id,details",
+              '1,2026-08-18T09:15:10Z,demo.reviewer@abifr.local,admin,invoice.reconciled,invoice,inv-demo-1,"{""findings"":2}"',
+              '2,2026-08-19T11:02:05Z,system,sys,document.prompt_injection_quarantined,document,doc-demo-2,"{""signals"":2}"',
+            ].join("\n")
+          : JSON.stringify({ mode: "DEMO", audit_logs: [{ id: 1, action: "invoice.reconciled" }] }, null, 2);
+      const blob = new Blob([content], {
+        type: format === "csv" ? "text/csv;charset=utf-8" : "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `abifr-demo-audit-logs.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return;
+    }
+
+    const res = await fetch(`${API_BASE}/audit-logs/export?format=${format}`, {
+      credentials: "include",
+      headers: this.headers(),
+    });
+    if (!res.ok) {
+      throw new Error(`Audit export failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `abifr-audit-logs.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }
 }
 
 export const api = new ApiClient();

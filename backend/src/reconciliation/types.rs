@@ -7,6 +7,16 @@ use uuid::Uuid;
 pub const RECONCILIATION_ENGINE_VERSION: &str = "abifr-deterministic-engine-v1.0.0";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedFxRateInput {
+    pub id: Uuid,
+    pub base_currency: String,
+    pub quote_currency: String,
+    pub rate: Decimal,
+    pub effective_date: NaiveDate,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeverityRules {
     pub critical_variance_abs: Decimal,
     pub high_variance_abs: Decimal,

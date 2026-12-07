@@ -3,11 +3,12 @@ use abifr_backend::{
         currency_decimal_places, normalize_date, normalize_money, normalize_unit,
         round_for_currency, NormalizationOutcome,
     },
+    notifications::{build_sanitized_alert_payload, AlertEvent},
     reconciliation::{
-        resolve_effective_contract_version, run_reconciliation, ContractLineItemInput,
-        ContractVersionInput, ExistingInvoiceSummary, InvoiceInput, InvoiceLineItemInput,
-        PaymentInput, PoLineItemInput, PurchaseOrderInput, SeverityRules,
-        RECONCILIATION_ENGINE_VERSION,
+        resolve_effective_contract_version, run_reconciliation, run_reconciliation_with_fx,
+        ContractLineItemInput, ContractVersionInput, ExistingInvoiceSummary, InvoiceInput,
+        InvoiceLineItemInput, PaymentInput, PoLineItemInput, PurchaseOrderInput, SeverityRules,
+        VerifiedFxRateInput, RECONCILIATION_ENGINE_VERSION,
     },
     reporting::{
         export_report_csv, export_report_pdf, export_report_xlsx, sanitize_csv_cell,
@@ -774,4 +775,122 @@ fn test_pdf_export_multipage_and_unicode() {
     assert!(pdf_str.contains(long_tail), "Long explanations past 105 chars must be wrapped, not truncated");
     assert!(pdf_str.contains("Cafe"), "Accent characters should be safely transliterated");
     assert!(pdf_str.contains("EUR 125.00") && pdf_str.contains("GBP 100.00"), "Currency symbols transliterated cleanly");
+}
+
+#[test]
+fn test_verified_fx_conversion_and_strict_unverified_rejection() {
+    let vendor_id = Uuid::new_v4();
+    let contract_id = Uuid::new_v4();
+    let inv_date = NaiveDate::from_ymd_opt(2026, 9, 10).unwrap();
+
+    let cv = ContractVersionInput {
+        version_id: Uuid::new_v4(),
+        contract_id,
+        contract_number: "FX-CTR-01".into(),
+        vendor_id,
+        currency: "USD".into(),
+        version_label: "v1.0".into(),
+        version_number: 1,
+        is_amendment: false,
+        effective_date: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        expiration_date: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+        price_tolerance_pct: None,
+        price_tolerance_abs: None,
+        quantity_tolerance_pct: None,
+        default_tax_rate: None,
+        allowed_additional_charges: vec![],
+        document_id: None,
+        line_items: vec![ContractLineItemInput {
+            id: Uuid::new_v4(),
+            item_code: Some("SKU-FX".into()),
+            description: "Cross-Currency Compute".into(),
+            unit: "unit".into(),
+            unit_price: dec!(100.00),
+            currency: "USD".into(),
+            discount_pct: dec!(0),
+            tax_rate: None,
+            min_quantity: None,
+            max_quantity: None,
+        }],
+    };
+
+    let inv = InvoiceInput {
+        id: Uuid::new_v4(),
+        document_id: None,
+        invoice_number: "FX-INV-01".into(),
+        vendor_id,
+        invoice_date: inv_date,
+        currency: "EUR".into(),
+        referenced_contract_number: Some("FX-CTR-01".into()),
+        referenced_po_number: None,
+        stated_subtotal: dec!(110.00),
+        stated_discount_total: dec!(0),
+        stated_tax_total: dec!(0),
+        stated_additional_charges: dec!(0),
+        stated_total: dec!(110.00),
+        is_credit_note: false,
+        line_items: vec![InvoiceLineItemInput {
+            id: Uuid::new_v4(),
+            line_number: 1,
+            item_code: Some("SKU-FX".into()),
+            description: "Cross-Currency Compute".into(),
+            quantity: dec!(1),
+            unit: "unit".into(),
+            unit_price: dec!(110.00),
+            discount_pct: dec!(0),
+            discount_amount: dec!(0),
+            tax_rate: None,
+            tax_amount: dec!(0),
+            stated_line_subtotal: dec!(110.00),
+            stated_line_total: dec!(110.00),
+            is_additional_charge: false,
+            human_confirmed_contract_item_id: None,
+            source_page: Some(1),
+            source_bbox: None,
+        }],
+    };
+
+    // 1. Without a verified FX rate on inv_date -> strictly flags CURRENCY_MISMATCH
+    let no_fx = run_reconciliation_with_fx(&inv, None, std::slice::from_ref(&cv), &[], &[], &[], &SeverityRules::default(), &[]);
+    assert!(no_fx.findings.iter().any(|f| f.category == "CURRENCY_MISMATCH"));
+
+    // 2. With verified FX rate 1 USD = 0.90 EUR on exact inv_date -> expected = 90.00 EUR, billed = 110.00 EUR -> CONTRACT_PRICE_MISMATCH variance 20.00 EUR
+    let fx = VerifiedFxRateInput {
+        id: Uuid::new_v4(),
+        base_currency: "USD".into(),
+        quote_currency: "EUR".into(),
+        rate: dec!(0.900000),
+        effective_date: inv_date,
+        source: "ECB_DAILY_REF".into(),
+    };
+    let with_fx = run_reconciliation_with_fx(&inv, None, &[cv], &[], &[], &[], &SeverityRules::default(), &[fx]);
+    assert!(!with_fx.findings.iter().any(|f| f.category == "CURRENCY_MISMATCH"));
+    assert!(with_fx.stages.iter().any(|s| s.stage_code == "FX" && s.status == "pass"));
+    let price_f = with_fx
+        .findings
+        .iter()
+        .find(|f| f.category == "CONTRACT_PRICE_MISMATCH")
+        .expect("expected price mismatch after verified FX conversion");
+    assert_eq!(price_f.expected_value, Some(dec!(90.00)));
+    assert_eq!(price_f.variance_amount, Some(dec!(20.00)));
+    assert_eq!(price_f.currency.as_deref(), Some("EUR"));
+}
+
+#[test]
+fn test_sanitized_alert_webhook_payload_omits_pii() {
+    let ev = AlertEvent {
+        event_type: "critical_finding_detected".into(),
+        severity: "critical".into(),
+        resource_type: "finding".into(),
+        resource_id: Uuid::new_v4(),
+        category: "DUPLICATE_INVOICE".into(),
+        occurred_at: Utc::now(),
+    };
+    let payload = build_sanitized_alert_payload(&ev);
+    let obj = payload.as_object().unwrap();
+    assert_eq!(obj["service"], "abifr-backend");
+    assert_eq!(obj["severity"], "critical");
+    assert!(!obj.contains_key("raw_text"));
+    assert!(!obj.contains_key("vendor_name"));
+    assert!(!obj.contains_key("iban"));
 }

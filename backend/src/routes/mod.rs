@@ -12,7 +12,7 @@ use crate::{
 use axum::{
     extract::FromRequestParts,
     http::{header, request::Parts, Method},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use serde::Deserialize;
@@ -136,6 +136,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/dashboard/overview", get(admin::dashboard_overview))
         // Documents, Extraction Viewer & Materialization
         .route("/documents/upload", post(documents::upload_document))
+        .route("/documents/upload-batch", post(documents::upload_documents_batch))
+        .route("/processing-jobs", get(admin::list_processing_jobs))
         .route("/documents", get(documents::list_documents))
         .route("/documents/{id}", get(documents::get_document_detail))
         .route("/documents/{id}/reprocess", post(documents::reprocess_document))
@@ -178,12 +180,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/reports", get(admin::list_reports))
         .route("/reports/generate", post(admin::generate_report_handler))
         .route("/reports/{id}/export", get(admin::export_report_handler))
-        // Models, Settings, Audit Logs & Synthetic Fixtures
+        // Verified FX Rates, Models, Settings, Metrics, Audit Logs & Synthetic Fixtures
+        .route("/fx-rates", get(admin::list_fx_rates).post(admin::create_fx_rate))
+        .route("/fx-rates/{id}", delete(admin::delete_fx_rate))
+        .route("/system/metrics", get(admin::get_system_metrics))
         .route("/models", get(admin::list_models))
         .route("/models/{provider}", patch(admin::update_model_config))
         .route("/settings", get(admin::list_settings))
         .route("/settings/{key}", patch(admin::update_setting))
         .route("/audit-logs", get(admin::list_audit_logs))
+        .route("/audit-logs/export", get(admin::export_audit_logs))
         .route("/fixtures/load-synthetic", post(admin::load_synthetic_fixtures_handler));
 
     Router::new().nest("/api/v1", api).with_state(state)

@@ -452,6 +452,41 @@ const DEMO_AUDIT_LOGS = [
   },
 ];
 
+let demoFxRates = [
+  {
+    id: "fx-demo-1",
+    base_currency: "USD",
+    quote_currency: "EUR",
+    rate: "0.920000",
+    effective_date: "2026-08-18",
+    source: "ECB_DAILY_REF",
+    reference_note: "Verified ECB euro foreign exchange reference rate",
+  },
+];
+
+const DEMO_JOBS = [
+  {
+    id: "job-demo-1",
+    job_type: "document_pipeline",
+    target_id: "doc-demo-1",
+    status: "completed",
+    attempts: 1,
+    max_attempts: 3,
+    last_error: null,
+    created_at: "2026-08-18T09:14:20Z",
+  },
+  {
+    id: "job-demo-2",
+    job_type: "document_pipeline",
+    target_id: "doc-demo-2",
+    status: "completed",
+    attempts: 1,
+    max_attempts: 3,
+    last_error: null,
+    created_at: "2026-08-19T11:02:00Z",
+  },
+];
+
 function paginate<T>(items: T[], url: URL): { slice: T[]; pagination: PaginationMeta } {
   const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || 25)));
   const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
@@ -778,6 +813,60 @@ export async function handleDemoRequest<T = any>(
   if (p === "/audit-logs") {
     const { slice, pagination } = paginate(DEMO_AUDIT_LOGS, url);
     return { audit_logs: slice, pagination } as T;
+  }
+
+  if (p === "/processing-jobs") {
+    const { slice, pagination } = paginate(DEMO_JOBS, url);
+    return {
+      jobs: slice,
+      summary: { queued: 0, running: 0, completed: DEMO_JOBS.length, failed: 0, dead_letter: 0 },
+      pagination,
+    } as T;
+  }
+
+  if (p === "/system/metrics") {
+    return {
+      postgresql: { connected: true, latency_ms: 1 },
+      doc_intel: { status: "demo" },
+      processing_jobs: {
+        queued: 0,
+        running: 0,
+        completed: DEMO_JOBS.length,
+        failed: 0,
+        dead_letter: 0,
+        stale_running_locks: 0,
+        oldest_queued_age_secs: 0,
+      },
+      agent_runs: {
+        total: DEMO_AGENT_RUNS.length,
+        failed_count: 0,
+        avg_duration_ms: 12,
+        max_duration_ms: 18,
+      },
+      alert_webhook_configured: false,
+    } as T;
+  }
+
+  if (p === "/fx-rates" && method === "GET") {
+    return { fx_rates: demoFxRates } as T;
+  }
+  if (p === "/fx-rates" && method === "POST") {
+    const next = {
+      id: `fx-demo-${Date.now()}`,
+      base_currency: String(body.base_currency || "").toUpperCase(),
+      quote_currency: String(body.quote_currency || "").toUpperCase(),
+      rate: String(body.rate || "1.0"),
+      effective_date: body.effective_date || "2026-08-18",
+      source: body.source || "DEMO_REF",
+      reference_note: body.reference_note || null,
+    };
+    demoFxRates = [next, ...demoFxRates];
+    return { id: next.id } as T;
+  }
+  if (p.startsWith("/fx-rates/") && method === "DELETE") {
+    const fxId = p.split("/")[2];
+    demoFxRates = demoFxRates.filter((r) => r.id !== fxId);
+    return { status: "deleted", id: fxId } as T;
   }
 
   throw new Error(
