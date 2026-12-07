@@ -16,4 +16,7 @@ doc-intel/__pycache__/
 
 .pytest_cache/
 frontend/tsconfig.tsbuildinfo
+frontend/playwright-report/
+frontend/test-results/
+backups/
 

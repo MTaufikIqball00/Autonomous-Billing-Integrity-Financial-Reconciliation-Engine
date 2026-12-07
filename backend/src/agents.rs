@@ -1,10 +1,12 @@
 use crate::{
     error::AppResult,
     normalization::{normalize_date, normalize_money, NormalizationOutcome},
+    notifications::{dispatch_alert_if_configured, AlertEvent},
     reconciliation::{
-        run_reconciliation, ContractLineItemInput, ContractVersionInput, ExistingInvoiceSummary,
-        InvoiceInput, InvoiceLineItemInput, PaymentInput, PoLineItemInput, PurchaseOrderInput,
-        ReconciliationOutput, RECONCILIATION_ENGINE_VERSION,
+        run_reconciliation_with_fx, ContractLineItemInput, ContractVersionInput,
+        ExistingInvoiceSummary, InvoiceInput, InvoiceLineItemInput, PaymentInput,
+        PoLineItemInput, PurchaseOrderInput, ReconciliationOutput, VerifiedFxRateInput,
+        RECONCILIATION_ENGINE_VERSION,
     },
     security::scan_prompt_injection,
     state::AppState,
@@ -496,6 +498,20 @@ pub async fn run_document_pipeline(
         )
         .await;
 
+    if injection_flagged {
+        dispatch_alert_if_configured(
+            state.config.alert_webhook_url.clone(),
+            AlertEvent {
+                event_type: "prompt_injection_flagged".into(),
+                severity: "high".into(),
+                resource_type: "document".into(),
+                resource_id: document_id,
+                category: "PROMPT_INJECTION_SIGNAL".into(),
+                occurred_at: Utc::now(),
+            },
+        );
+    }
+
     // Auto-materialize into typed financial entity when fully valid & unambiguous
     if !needs_human_review
         && matches!(
@@ -809,9 +825,32 @@ pub async fn run_invoice_reconciliation_workflow(
 
     let severity_rules = state.load_severity_rules().await;
 
+    let fx_rows = sqlx::query(
+        r#"
+        SELECT id, base_currency, quote_currency, rate, effective_date, source
+        FROM verified_fx_rates
+        WHERE effective_date = $1
+        "#,
+    )
+    .bind(invoice_input.invoice_date)
+    .fetch_all(&state.db)
+    .await?;
+
+    let fx_rates: Vec<VerifiedFxRateInput> = fx_rows
+        .into_iter()
+        .map(|r| VerifiedFxRateInput {
+            id: r.get("id"),
+            base_currency: r.get("base_currency"),
+            quote_currency: r.get("quote_currency"),
+            rate: r.get("rate"),
+            effective_date: r.get("effective_date"),
+            source: r.get("source"),
+        })
+        .collect();
+
     // AGENT 4 — DOCUMENT_MATCHER + AGENT 5 — RECONCILIATION_AGENT (authoritative deterministic Rust engine)
     let t_start = Instant::now();
-    let output = run_reconciliation(
+    let output = run_reconciliation_with_fx(
         &invoice_input,
         inv_sha256.as_deref(),
         &contract_versions,
@@ -819,6 +858,7 @@ pub async fn run_invoice_reconciliation_workflow(
         &existing_invoices,
         &payments,
         &severity_rules,
+        &fx_rates,
     );
     let elapsed_ms = t_start.elapsed().as_millis() as i32;
 
@@ -893,6 +933,7 @@ pub async fn run_invoice_reconciliation_workflow(
     }
 
     let mut finding_ids = Vec::new();
+    let mut critical_alerts: Vec<(Uuid, String)> = Vec::new();
     for f in &output.findings {
         let fid: Uuid = sqlx::query_scalar(
             r#"
@@ -930,6 +971,9 @@ pub async fn run_invoice_reconciliation_workflow(
         .await?;
 
         finding_ids.push(fid);
+        if f.severity.eq_ignore_ascii_case("critical") {
+            critical_alerts.push((fid, f.category.clone()));
+        }
 
         for ev in &f.evidence_refs {
             sqlx::query(
@@ -1013,6 +1057,20 @@ pub async fn run_invoice_reconciliation_workflow(
     }
 
     tx.commit().await?;
+
+    for (fid, category) in critical_alerts {
+        dispatch_alert_if_configured(
+            state.config.alert_webhook_url.clone(),
+            AlertEvent {
+                event_type: "critical_finding_detected".into(),
+                severity: "critical".into(),
+                resource_type: "finding".into(),
+                resource_id: fid,
+                category,
+                occurred_at: Utc::now(),
+            },
+        );
+    }
 
     // Record auditable Agent Runs 4, 5, 6, 7, 8
     record_agent_run(

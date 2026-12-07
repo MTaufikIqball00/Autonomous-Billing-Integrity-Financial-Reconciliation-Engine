@@ -9,7 +9,12 @@
 ## ✨ Fitur Utama
 
 - **Ingesti Dokumen Aman & Bebas Race Condition** — Mendukung PDF digital, PDF hasil scan, PNG, JPEG, TIFF, DOCX, XLSX, dan CSV. Validasi ekstensi, ukuran, MIME, dan *magic bytes*; fingerprint SHA-256; deteksi file duplikat; penyimpanan *content-addressed* yang tidak dapat diubah (dokumen asli selalu dipertahankan), serta klaim job sinkron/asinkron PostgreSQL dengan pemulihan *stale lock*.
-- **Document Intelligence Multimodal** — Ekstraksi teks + *bounding box* (PyMuPDF), OCR dokumen scan (RapidOCR / PaddleOCR PP-OCRv4), deteksi halaman **hybrid teks + scan** berdasarkan rasio cakupan gambar, batas halaman terkonfigurasi (`DOC_INTEL_MAX_PAGES`), serta ekstraksi tabel dan *line item*. Setiap field menyimpan nilai asli, teks sumber, halaman, lokasi, metode ekstraksi, dan confidence (bernilai `null` jika tidak tersedia — **tidak pernah dikarang**).
+- **Document Intelligence Multimodal** — Ekstraksi teks + *bounding box* (PyMuPDF), OCR dokumen scan (RapidOCR / PaddleOCR PP-OCRv4), deteksi halaman **hybrid teks + scan** berdasarkan rasio cakupan gambar, batas halaman terkonfigurasi (`DOC_INTEL_MAX_PAGES`), dukungan input gambar halaman multimodal opsional (`ENABLE_EXTERNAL_AI=true` + redaction + fallback deterministik), serta ekstraksi tabel dan *line item*. Setiap field menyimpan nilai asli, teks sumber, halaman, lokasi, metode ekstraksi, dan confidence (`null` jika tidak tersedia — **tidak pernah dikarang**).
+- **Batch Multi-File Upload & Monitor Antrean** — Endpoint `POST /api/v1/documents/upload-batch` memproses unggahan multi-dokumen secara asinkron ke tabel `processing_jobs`, dipantau lewat `/processing-jobs` dan metrik `/system/metrics`.
+- **Verified FX Rates (Tanpa Kurs Fiktif)** — Kurs terverifikasi per pasangan mata uang & tanggal efektif (`verified_fx_rates`) dapat dikelola oleh Admin/Reviewer; hanya diterapkan jika tanggal & pasangan tepat cocok pada tanggal invoice, jika tidak tetap ditandai `CURRENCY_MISMATCH`.
+- **Dual-Approval Matrix & Alert Webhook** — Temuan `critical` atau varians di atas threshold memerlukan persetujuan 2 reviewer/admin berbeda (`finding_approvals`) sebelum berstatus final, disertai notifikasi webhook tersanitasi tanpa PII (`ALERT_WEBHOOK_URL`, nonaktif secara default).
+- **Keamanan & Infrastruktur Produksi** — RBAC, Argon2, JWT cookie `HttpOnly` + `X-CSRF-Token`, revokasi `user_sessions`, rate limiter TTL, HTTP security headers (`CSP`, `X-Frame-Options`, `nosniff`, `Referrer-Policy`) di `next.config.ts`, **Container Docker + `docker-compose.yml`**, serta skrip backup/restore terkoordinasi `scripts/backup.ps1` & `scripts/backup.sh` dengan verifikasi SHA-256.
+- **Ekspor Laporan & Audit Log** — Laporan audit CSV/XLSX/PDF serta ekspor Audit Log (`CSV`/`JSON`) yang telah disanitasi terhadap CSV formula injection (CWE-1236).
 - **Document-to-Entity Materialization Bridge** — Dokumen terstruktur (`invoice`, `contract`, `purchase_order`, `payment_record`, `credit_note`, `debit_note`) dimaterialisasi ke entitas finansial secara otomatis jika seluruh field valid, atau melalui pratinjau & konfirmasi manusia pada *Evidence Viewer* bila terdapat field ambigu, lalu langsung memicu alur rekonsiliasi.
 - **Normalisasi Keuangan Deterministik** — Aritmetika desimal (`rust_decimal`, nol `f32`/`f64`), presisi mata uang ISO 4217 (JPY=0, USD=2, KWD=3), format pemisah US/Eropa, nilai negatif akuntansi. Nilai ambigu (mis. `1,250` atau `04/05/2026`) **ditandai untuk ditinjau**, bukan dinormalisasi diam-diam.
 - **Mesin Rekonsiliasi 12 Tahap (A–L)** — Pencocokan dokumen, resolusi versi kontrak/amandemen yang berlaku pada tanggal invoice, pencocokan PO, pencocokan line item, verifikasi kuantitas, harga satuan (toleransi kontrak; ditandai `UNDEFINED` bila tidak terdokumentasi), diskon, pajak, subtotal/total, biaya tambahan tidak sah, rekonsiliasi pembayaran, dan deteksi duplikat.
@@ -68,22 +73,29 @@ python -m venv doc-intel\.venv
 cd frontend; npm install; npm run build; cd ..
 ```
 
-### Menjalankan (Windows PowerShell)
+### Menjalankan (Windows PowerShell & Docker)
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\launch.ps1          # interaktif
 powershell -ExecutionPolicy Bypass -File .\scripts\launch.ps1 -Detached # background
 powershell -ExecutionPolicy Bypass -File .\scripts\stop.ps1            # hentikan
+
+# Backup & Restore terkoordinasi (PostgreSQL dump + storage blobs + verifikasi SHA-256)
+powershell -ExecutionPolicy Bypass -File .\scripts\backup.ps1 -Action backup -OutDir .\backups
+powershell -ExecutionPolicy Bypass -File .\scripts\backup.ps1 -Action restore -SnapshotDir .\backups\abifr-backup-YYYYMMDD-HHMMSS
+
+# Atau orkestrasi seluruh container via Docker Compose
+docker compose up --build
 ```
 Saat pertama kali dijalankan, launcher membuat file `.env` dengan secret acak dan password bootstrap unik untuk tiap role (`BOOTSTRAP_ADMIN_PASSWORD`, `BOOTSTRAP_REVIEWER_PASSWORD`, `BOOTSTRAP_ANALYST_PASSWORD`, `BOOTSTRAP_AUDITOR_PASSWORD`). Gunakan `BOOTSTRAP_ADMIN_PASSWORD` di `.env` untuk login awal (`admin@abifr.local`), lalu rotasi melalui menu **Settings & Audit Log**.
 
 Buka **http://127.0.0.1:14300**.
 
-> Linux/macOS: salin `.env.example` ke `.env`, lalu jalankan `bash scripts/launch.sh`.
+> Linux/macOS: salin `.env.example` ke `.env`, lalu jalankan `bash scripts/launch.sh` (atau `bash scripts/backup.sh backup`).
 
 ### 🌐 Deploy Demo Portofolio ke Vercel (Frontend Saja)
 1. Buka [vercel.com/new](https://vercel.com/new) dan import repository GitHub ini.
 2. Atur **Root Directory** menjadi `frontend`, lalu klik **Deploy**.
-3. Pada halaman login, klik tombol **Launch Interactive Demo (Synthetic Data)** untuk mencoba seluruh 14 modul UI, *Evidence Viewer*, *Reconciliation Workbench*, filter *Audit Findings*, simulasi review, ganti role RBAC (`admin`/`reviewer`/`analyst`/`auditor`), serta ekspor CSV secara langsung di browser tanpa memerlukan backend aktif. Seluruh data demo diberi label jelas `[DEMO MODE — SYNTHETIC DATA]`.
+3. Pada halaman login, klik tombol **Launch Interactive Demo (Synthetic Data)** untuk mencoba seluruh 14 modul UI, *Evidence Viewer*, *Reconciliation Workbench*, filter *Audit Findings*, simulasi review, ganti role RBAC (`admin`/`reviewer`/`analyst`/`auditor`), *Verified FX Rates Registry*, serta ekspor CSV/JSON secara langsung di browser tanpa memerlukan backend aktif. Seluruh data demo diberi label jelas `[DEMO MODE — SYNTHETIC DATA]`.
 
 ---
 
@@ -91,31 +103,32 @@ Buka **http://127.0.0.1:14300**.
 
 ```powershell
 cd backend; cargo clippy --all-targets -- -D warnings
-cd backend; cargo test --test comprehensive_tests                  # 13 tes unit & keamanan Rust
-.\doc-intel\.venv\Scripts\python.exe -m pytest doc-intel\tests -v  # 9 tes Python doc-intel
+cd backend; cargo test --test comprehensive_tests                  # 15 tes unit & keamanan Rust
+.\doc-intel\.venv\Scripts\python.exe -m pytest doc-intel\tests -v  # 12 tes Python doc-intel
 cd frontend; npm run typecheck; npm test; npm run build            # tsc, 6 tes Vitest, build Next.js 15.5.29
-.\doc-intel\.venv\Scripts\python.exe scripts\verify_e2e.py           # 14 cek E2E live (saat stack aktif)
+cd frontend; npm run test:e2e                                      # tes E2E browser Playwright
+.\doc-intel\.venv\Scripts\python.exe scripts\verify_e2e.py           # cek E2E live stack lengkap
 ```
 
 > Untuk menjalankan tes integrasi HTTP terhadap PostgreSQL aktif (`backend/tests/http_integration_tests.rs`), ekspor variabel `.env` (terutama `DATABASE_URL`) lalu jalankan `cd backend; cargo test --test http_integration_tests -- --nocapture`.
 
 Hasil verifikasi terakhir pada mesin lokal:
 - `cargo clippy --all-targets -- -D warnings`: **0 warnings/errors**
-- `comprehensive_tests`: **13/13 lulus**
-- `http_integration_tests`: **1/1 lulus** (cookie `HttpOnly`, CSRF, revokasi `/auth/logout`, rate limit `429`, user nonaktif, RBAC 4 role, materialisasi, rekonsiliasi, review, & ekspor CSV/XLSX/PDF)
-- `pytest doc-intel\tests -v`: **9/9 lulus**
-- `frontend` (`tsc`, Vitest, `next build`): **6/6 lulus**, build Next.js `15.5.29` sukses
-- `scripts\verify_e2e.py`: **14/14 cek live E2E lulus**
+- `comprehensive_tests`: **15/15 lulus**
+- `http_integration_tests`: **lulus** (cookie `HttpOnly`, CSRF, revokasi `/auth/logout`, rate limit `429`, user nonaktif, RBAC 4 role, materialisasi, batch upload & antrean, Verified FX CRUD & rekonsiliasi lintas mata uang, dual-approval matrix `critical`, `/system/metrics`, & ekspor audit log CSV/JSON)
+- `pytest doc-intel\tests -v`: **12/12 lulus**
+- `frontend` (`tsc`, Vitest, `next build`, Playwright E2E): **lulus**
+- `scripts\verify_e2e.py`: **seluruh cek live E2E lulus**
 
 ---
 
 ## ⚠️ Keterbatasan
 
-- Provider AI eksternal (OpenAI/Gemini) sudah diimplementasikan dengan *redaction* dan header auth aman, namun nonaktif secara default (`ENABLE_EXTERNAL_AI=false`) dan belum diuji dengan API key produksi nyata.
+- Provider AI eksternal (OpenAI/Gemini) sudah mendukung input gambar multimodal + *redaction*, namun nonaktif secara default (`ENABLE_EXTERNAL_AI=false`) dan belum diuji dengan API key produksi nyata.
 - Redis bersifat opsional; antrean default menggunakan PostgreSQL (`FOR UPDATE SKIP LOCKED`).
-- Belum ada konversi kurs otomatis (sengaja — selisih mata uang dipisahkan dan ditandai, bukan dikonversi secara diam-diam).
+- Konversi lintas mata uang hanya dilakukan bila tersedia **Verified FX Rate** dengan tanggal efektif yang persis sama pada `verified_fx_rates`; jika tidak ada, sistem tetap menandai `CURRENCY_MISMATCH` tanpa mengarang kurs.
 - Tidak ada eksekusi pembayaran otomatis ke sistem keuangan eksternal.
-- Proyek ini terverifikasi secara lokal dan memiliki pipeline CI, namun sebelum deployment produksi tetap memerlukan terminasi TLS (HTTPS + `COOKIE_SECURE=true`), manajemen secret eksternal, backup database otomatis, dan uji penetrasi.
+- Sebelum deployment produksi terbuka tetap diperlukan terminasi TLS (HTTPS + `COOKIE_SECURE=true`), manajemen secret KMS, serta uji penetrasi.
 
 ---
 

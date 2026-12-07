@@ -232,7 +232,7 @@ pub async fn review_finding(
     require_permission(&claims, "findings:review")?;
     let fid = parse_uuid(&id, "finding_id")?;
 
-    let (new_status, new_rev_status) = match req.action.as_str() {
+    let (target_status, target_rev_status) = match req.action.as_str() {
         "approve" => ("approved", "approved"),
         "reject" => ("rejected", "rejected"),
         "resolve" => ("resolved", "resolved"),
@@ -241,10 +241,100 @@ pub async fn review_finding(
         _ => return Err(AppError::BadRequest("Invalid review action.".into())),
     };
 
-    let prev = sqlx::query("SELECT status, reviewer_status, resolution_notes FROM anomaly_findings WHERE id = $1")
+    let prev = sqlx::query(
+        "SELECT status, reviewer_status, severity, variance_amount, resolution_notes FROM anomaly_findings WHERE id = $1",
+    )
+    .bind(fid)
+    .fetch_one(&state.db)
+    .await?;
+
+    let prev_status: String = prev.get("status");
+    let prev_rev_status: String = prev.get("reviewer_status");
+    let severity: String = prev.get("severity");
+    let variance_amount: Option<Decimal> = prev.get("variance_amount");
+
+    // Dual-approval governance check for critical findings or high-value variances
+    let matrix_val: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT setting_value FROM system_settings WHERE setting_key = 'approval_matrix'",
+    )
+    .fetch_optional(&state.db)
+    .await?;
+
+    let require_dual_critical = matrix_val
+        .as_ref()
+        .and_then(|v| v.get("require_dual_approval_for_critical"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let dual_threshold: Decimal = matrix_val
+        .as_ref()
+        .and_then(|v| v.get("dual_approval_variance_threshold"))
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse().ok())
+                .or_else(|| v.as_i64().map(Decimal::from))
+        })
+        .unwrap_or_else(|| Decimal::from(5000));
+    let required_approvers: i64 = matrix_val
+        .as_ref()
+        .and_then(|v| v.get("required_distinct_approvers"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(2)
+        .max(1);
+
+    let needs_dual = matches!(req.action.as_str(), "approve" | "resolve")
+        && required_approvers > 1
+        && ((require_dual_critical && severity.eq_ignore_ascii_case("critical"))
+            || variance_amount
+                .map(|v| v.abs() >= dual_threshold)
+                .unwrap_or(false));
+
+    let mut approvals_count: i64 = 0;
+    let (new_status, new_rev_status) = if needs_dual {
+        let already_by_actor: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM finding_approvals WHERE finding_id = $1 AND reviewer_id = $2",
+        )
+        .bind(fid)
+        .bind(claims.sub)
+        .fetch_one(&state.db)
+        .await?;
+
+        if already_by_actor > 0 && prev_rev_status == "pending_second_approval" {
+            return Err(AppError::Conflict(
+                "Dual approval requires confirmation from a second distinct reviewer or admin."
+                    .into(),
+            ));
+        }
+
+        sqlx::query(
+            r#"
+            INSERT INTO finding_approvals (finding_id, reviewer_id, decision, notes)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (finding_id, reviewer_id)
+            DO UPDATE SET decision = EXCLUDED.decision, notes = EXCLUDED.notes, created_at = NOW()
+            "#,
+        )
+        .bind(fid)
+        .bind(claims.sub)
+        .bind(&req.action)
+        .bind(&req.notes)
+        .execute(&state.db)
+        .await?;
+
+        approvals_count = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM finding_approvals WHERE finding_id = $1",
+        )
         .bind(fid)
         .fetch_one(&state.db)
         .await?;
+
+        if approvals_count < required_approvers {
+            ("requires_review", "pending_second_approval")
+        } else {
+            (target_status, target_rev_status)
+        }
+    } else {
+        (target_status, target_rev_status)
+    };
 
     sqlx::query(
         r#"
@@ -275,12 +365,14 @@ pub async fn review_finding(
     .bind(&req.action)
     .bind(claims.sub)
     .bind(serde_json::json!({
-        "status": prev.get::<String, _>("status"),
-        "reviewer_status": prev.get::<String, _>("reviewer_status")
+        "status": prev_status,
+        "reviewer_status": prev_rev_status
     }))
     .bind(serde_json::json!({
         "status": new_status,
-        "reviewer_status": new_rev_status
+        "reviewer_status": new_rev_status,
+        "dual_approval_required": needs_dual,
+        "approvals_count": approvals_count
     }))
     .bind(&req.notes)
     .execute(&state.db)
@@ -293,11 +385,23 @@ pub async fn review_finding(
             &format!("finding.{}", req.action),
             "finding",
             Some(&fid.to_string()),
-            serde_json::json!({ "notes": req.notes, "new_status": new_status }),
+            serde_json::json!({
+                "notes": req.notes,
+                "new_status": new_status,
+                "reviewer_status": new_rev_status,
+                "dual_approval_required": needs_dual,
+                "approvals_count": approvals_count
+            }),
         )
         .await;
 
-    Ok(Json(serde_json::json!({ "status": new_status, "reviewer_status": new_rev_status })))
+    Ok(Json(serde_json::json!({
+        "status": new_status,
+        "reviewer_status": new_rev_status,
+        "dual_approval_required": needs_dual,
+        "approvals_count": approvals_count,
+        "required_approvals": if needs_dual { required_approvers } else { 1 }
+    })))
 }
 
 pub async fn get_review_queue(
@@ -308,13 +412,13 @@ pub async fn get_review_queue(
 
     let pending_findings = sqlx::query(
         r#"
-        SELECT f.id, f.category, f.classification_type, f.severity, f.status,
+        SELECT f.id, f.category, f.classification_type, f.severity, f.status, f.reviewer_status,
                f.variance_amount, f.currency, f.explanation, f.detected_at,
                v.legal_name AS vendor_name, i.invoice_number, f.document_id
         FROM anomaly_findings f
         LEFT JOIN vendors v ON v.id = f.vendor_id
         LEFT JOIN invoices i ON i.id = f.invoice_id
-        WHERE f.reviewer_status = 'pending' OR f.status IN ('requires_review', 'escalated')
+        WHERE f.reviewer_status IN ('pending', 'pending_second_approval') OR f.status IN ('requires_review', 'escalated')
         ORDER BY CASE f.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.detected_at DESC
         "#,
     )
@@ -334,6 +438,7 @@ pub async fn get_review_queue(
             "classification_type": r.get::<String, _>("classification_type"),
             "severity": r.get::<String, _>("severity"),
             "status": r.get::<String, _>("status"),
+            "reviewer_status": r.get::<String, _>("reviewer_status"),
             "variance_amount": r.get::<Option<Decimal>, _>("variance_amount"),
             "currency": r.get::<Option<String>, _>("currency"),
             "explanation": r.get::<String, _>("explanation"),

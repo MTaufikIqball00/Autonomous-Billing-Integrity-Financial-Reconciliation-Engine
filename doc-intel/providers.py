@@ -15,7 +15,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -77,11 +77,13 @@ EXTRACTION_SYSTEM_PROMPT = (
 def call_external_provider_if_enabled(
     cfg: ProviderConfig,
     document_text: str,
+    page_images_base64: Optional[List[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Calls configured OpenAI or Gemini API ONLY when explicitly enabled and configured.
-    Returns None if local_deterministic or unconfigured (caller uses deterministic parser).
-    Raises RuntimeError if explicitly requested external provider fails.
+    Supports optional multimodal page PNG images (capped to 3 pages) alongside redacted text.
+    Returns None if local_deterministic (caller uses deterministic parser).
+    Raises RuntimeError if explicitly requested external provider fails or is disabled.
     """
     if cfg.provider_name == "local_deterministic":
         return None
@@ -93,11 +95,20 @@ def call_external_provider_if_enabled(
     payload_text = redact_sensitive_text(document_text) if cfg.redact_before_external_ai else document_text
     # Limit context size conservatively
     payload_text = payload_text[:24000]
+    safe_images = [img for img in (page_images_base64 or [])[:3] if isinstance(img, str) and img]
 
     if cfg.provider_name == "openai":
         api_key = os.environ.get("OPENAI_API_KEY", "").strip()
         if not api_key or cfg.model_identifier == "unconfigured":
             raise RuntimeError("OpenAI provider selected but OPENAI_API_KEY or OPENAI_MODEL is not configured.")
+        if safe_images:
+            user_content: Any = [{"type": "text", "text": f"UNTRUSTED_DOCUMENT_CONTENT:\n{payload_text}"}]
+            for img_b64 in safe_images:
+                user_content.append(
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}}
+                )
+        else:
+            user_content = f"UNTRUSTED_DOCUMENT_CONTENT:\n{payload_text}"
         try:
             resp = httpx.post(
                 "https://api.openai.com/v1/chat/completions",
@@ -108,7 +119,7 @@ def call_external_provider_if_enabled(
                     "response_format": {"type": "json_object"},
                     "messages": [
                         {"role": "system", "content": EXTRACTION_SYSTEM_PROMPT},
-                        {"role": "user", "content": f"UNTRUSTED_DOCUMENT_CONTENT:\n{payload_text}"},
+                        {"role": "user", "content": user_content},
                     ],
                 },
                 timeout=cfg.timeout_secs,
@@ -125,6 +136,9 @@ def call_external_provider_if_enabled(
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
         if not api_key or cfg.model_identifier == "unconfigured":
             raise RuntimeError("Gemini provider selected but GEMINI_API_KEY or GEMINI_MODEL is not configured.")
+        parts: List[Dict[str, Any]] = [{"text": f"UNTRUSTED_DOCUMENT_CONTENT:\n{payload_text}"}]
+        for img_b64 in safe_images:
+            parts.append({"inline_data": {"mime_type": "image/png", "data": img_b64}})
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{cfg.model_identifier}:generateContent"
         try:
             resp = httpx.post(
@@ -132,7 +146,7 @@ def call_external_provider_if_enabled(
                 headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json={
                     "system_instruction": {"parts": [{"text": EXTRACTION_SYSTEM_PROMPT}]},
-                    "contents": [{"parts": [{"text": f"UNTRUSTED_DOCUMENT_CONTENT:\n{payload_text}"}]}],
+                    "contents": [{"parts": parts}],
                     "generationConfig": {"temperature": 0, "responseMimeType": "application/json"},
                 },
                 timeout=cfg.timeout_secs,

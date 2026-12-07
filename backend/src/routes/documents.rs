@@ -197,6 +197,161 @@ pub async fn upload_document(
     ))
 }
 
+pub async fn upload_documents_batch(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    mut multipart: Multipart,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    require_permission(&claims, "documents:write")?;
+    state
+        .api_rate_limiter
+        .check(&format!("upload_batch:{}", claims.sub))?;
+
+    let mut vendor_id: Option<Uuid> = None;
+    let mut files: Vec<(String, String, Vec<u8>)> = Vec::new();
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| AppError::BadRequest(format!("Multipart error: {}", e)))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        if name == "file" || name == "files" {
+            let fname = field.file_name().unwrap_or("upload.bin").to_string();
+            let mime = field.content_type().unwrap_or("").to_string();
+            let data = field
+                .bytes()
+                .await
+                .map_err(|e| AppError::BadRequest(format!("Failed reading uploaded file: {}", e)))?;
+            if !data.is_empty() {
+                files.push((fname, mime, data.to_vec()));
+            }
+        } else if name == "vendor_id" {
+            if let Ok(t) = field.text().await {
+                if !t.trim().is_empty() {
+                    vendor_id = Some(parse_uuid(t.trim(), "vendor_id")?);
+                }
+            }
+        }
+    }
+
+    if files.is_empty() {
+        return Err(AppError::BadRequest(
+            "Provide at least one non-empty file in 'file' or 'files' form fields.".into(),
+        ));
+    }
+
+    let mut uploaded = Vec::new();
+    let mut errors = Vec::new();
+
+    for (fname, declared_mime, bytes) in files {
+        let validated = match state
+            .storage
+            .store_immutable(&fname, &declared_mime, &bytes)
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(serde_json::json!({ "filename": fname, "error": e.to_string() }));
+                continue;
+            }
+        };
+
+        let existing_dup: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM documents WHERE sha256_hash = $1 ORDER BY created_at ASC LIMIT 1",
+        )
+        .bind(&validated.sha256_hash)
+        .fetch_optional(&state.db)
+        .await?;
+
+        let doc_id: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO documents (
+                original_filename, stored_blob_key, sha256_hash, file_size_bytes,
+                declared_mime_type, detected_mime_type, file_extension,
+                is_duplicate_file, duplicate_of_document_id, vendor_id, uploaded_by
+            )
+            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+            RETURNING id
+            "#,
+        )
+        .bind(&validated.original_filename)
+        .bind(&validated.stored_blob_key)
+        .bind(&validated.sha256_hash)
+        .bind(validated.file_size_bytes)
+        .bind(&validated.declared_mime)
+        .bind(&validated.detected_mime)
+        .bind(&validated.extension)
+        .bind(existing_dup.is_some())
+        .bind(existing_dup)
+        .bind(vendor_id)
+        .bind(claims.sub)
+        .fetch_one(&state.db)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO document_versions (document_id, version_number, sha256_hash, stored_blob_key, change_note, created_by) VALUES ($1, 1, $2, $3, 'Initial immutable batch upload', $4)",
+        )
+        .bind(doc_id)
+        .bind(&validated.sha256_hash)
+        .bind(&validated.stored_blob_key)
+        .bind(claims.sub)
+        .execute(&state.db)
+        .await?;
+
+        let job_id: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO processing_jobs (idempotency_key, job_type, target_id, status, attempts, locked_at, payload)
+            VALUES ($1, 'document_pipeline', $2, 'queued', 0, NULL, $3)
+            RETURNING id
+            "#,
+        )
+        .bind(format!("doc_pipeline:{}", doc_id))
+        .bind(doc_id)
+        .bind(serde_json::json!({ "document_id": doc_id, "actor_id": claims.sub, "batch": true }))
+        .fetch_one(&state.db)
+        .await?;
+
+        state
+            .redis
+            .publish_job_signal("abifr:jobs", &job_id.to_string())
+            .await;
+
+        state
+            .log_audit(
+                Some(claims.sub),
+                Some(&claims.role),
+                "document.batch_queued",
+                "document",
+                Some(&doc_id.to_string()),
+                serde_json::json!({
+                    "filename": validated.original_filename,
+                    "sha256": validated.sha256_hash,
+                    "job_id": job_id
+                }),
+            )
+            .await;
+
+        uploaded.push(serde_json::json!({
+            "id": doc_id,
+            "job_id": job_id,
+            "original_filename": validated.original_filename,
+            "sha256_hash": validated.sha256_hash,
+            "is_duplicate_file": existing_dup.is_some(),
+            "status": "queued"
+        }));
+    }
+
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "queued_count": uploaded.len(),
+            "uploaded": uploaded,
+            "errors": errors
+        })),
+    ))
+}
+
 pub async fn list_documents(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,

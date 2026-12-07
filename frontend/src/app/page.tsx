@@ -78,6 +78,7 @@ export default function HomePage() {
   // Live DB / Demo state
   const [overview, setOverview] = useState<any>(null);
   const [documents, setDocuments] = useState<any[]>([]);
+  const [processingJobs, setProcessingJobs] = useState<any>(null);
   const [vendors, setVendors] = useState<any[]>([]);
   const [contracts, setContracts] = useState<any[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<any[]>([]);
@@ -91,6 +92,8 @@ export default function HomePage() {
   const [externalAiEnv, setExternalAiEnv] = useState(false);
   const [settings, setSettings] = useState<any[]>([]);
   const [users, setUsers] = useState<any[]>([]);
+  const [fxRates, setFxRates] = useState<any[]>([]);
+  const [systemMetrics, setSystemMetrics] = useState<any>(null);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
 
   // Active modals
@@ -121,13 +124,15 @@ export default function HomePage() {
           break;
         }
         case "documents": {
-          const [docs, vends] = await Promise.all([
+          const [docs, vends, jobsRes] = await Promise.all([
             api.request(`/documents?${buildPaginationQuery(PAGE_SIZE, offset)}`),
             api.request(`/vendors?${buildPaginationQuery(100, 0)}`),
+            api.request("/processing-jobs?limit=20&offset=0").catch(() => null),
           ]);
           setDocuments(docs.documents || []);
           setTabPagination("documents", docs.pagination);
           setVendors(vends.vendors || []);
+          setProcessingJobs(jobsRes);
           break;
         }
         case "vendors": {
@@ -229,7 +234,7 @@ export default function HomePage() {
           break;
         }
         case "settings": {
-          const [stgs, logsRes, usersRes] = await Promise.all([
+          const [stgs, logsRes, usersRes, fxRes, metricsRes] = await Promise.all([
             api.request("/settings"),
             api.request(`/audit-logs?${buildPaginationQuery(PAGE_SIZE, offset)}`).catch(() => ({
               audit_logs: [],
@@ -238,11 +243,15 @@ export default function HomePage() {
             user.role === "admin"
               ? api.request("/users").catch(() => ({ users: [] }))
               : Promise.resolve({ users: [] }),
+            api.request("/fx-rates").catch(() => ({ fx_rates: [] })),
+            api.request("/system/metrics").catch(() => null),
           ]);
           setSettings(stgs.settings || []);
           setAuditLogs(logsRes.audit_logs || []);
           setTabPagination("settings", logsRes.pagination);
           setUsers(usersRes.users || []);
+          setFxRates(fxRes.fx_rates || []);
+          setSystemMetrics(metricsRes);
           break;
         }
       }
@@ -623,6 +632,7 @@ export default function HomePage() {
             overview={overview}
             documents={documents}
             documentsPagination={paginationMap.documents}
+            processingJobs={processingJobs}
             vendors={vendors}
             vendorsPagination={paginationMap.vendors}
             contracts={contracts}
@@ -646,6 +656,8 @@ export default function HomePage() {
             externalAiEnv={externalAiEnv}
             settings={settings}
             users={users}
+            fxRates={fxRates}
+            systemMetrics={systemMetrics}
             auditLogs={auditLogs}
             auditPagination={paginationMap.settings}
             onPageChange={handlePageChange}

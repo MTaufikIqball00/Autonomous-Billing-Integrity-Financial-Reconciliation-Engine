@@ -741,8 +741,20 @@ def process_document(
     provider_error = None
     if cfg.provider_name != "local_deterministic":
         redaction_applied = cfg.redact_before_external_ai
+        page_images: List[str] = []
+        if cfg.enable_external_ai and ext in ("pdf", "png", "jpg", "jpeg", "tif", "tiff"):
+            page_limit = min(3, max(1, int(parsed.get("page_count", 1))))
+            for p_idx in range(1, page_limit + 1):
+                try:
+                    rendered = render_page_png_base64(file_bytes, ext, page_number=p_idx)
+                    if rendered.get("data_base64"):
+                        page_images.append(rendered["data_base64"])
+                except Exception:
+                    break
         try:
-            external_result = call_external_provider_if_enabled(cfg, raw_text)
+            external_result = call_external_provider_if_enabled(
+                cfg, raw_text, page_images_base64=page_images or None
+            )
         except Exception as exc:
             provider_error = str(exc)
 
@@ -774,6 +786,28 @@ def process_document(
         },
         "prompt_injection_signals": injection_signals,
     }
+
+
+def process_batch_documents(
+    items: List[Dict[str, Any]],
+    max_pages: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Process multiple document payloads safely, isolating per-document validation failures."""
+    outcomes: List[Dict[str, Any]] = []
+    for item in items:
+        filename = str(item.get("filename", "unnamed"))
+        try:
+            result = process_document(
+                file_bytes=item["file_bytes"],
+                extension=str(item["extension"]),
+                provider_override=item.get("provider_override"),
+                model_override=item.get("model_override"),
+                max_pages=max_pages,
+            )
+            outcomes.append({"filename": filename, "status": "ok", "result": result})
+        except Exception as exc:
+            outcomes.append({"filename": filename, "status": "error", "error": str(exc)})
+    return outcomes
 
 
 def render_page_png_base64(file_bytes: bytes, extension: str, page_number: int = 1) -> Dict[str, Any]:

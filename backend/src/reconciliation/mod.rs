@@ -25,10 +25,35 @@ pub fn run_reconciliation(
     payments: &[PaymentInput],
     severity_rules: &SeverityRules,
 ) -> ReconciliationOutput {
+    run_reconciliation_with_fx(
+        invoice,
+        invoice_sha256,
+        contract_versions,
+        purchase_orders,
+        existing_invoices,
+        payments,
+        severity_rules,
+        &[],
+    )
+}
+
+/// Deterministic reconciliation engine with optional verified FX conversion (never fabricated).
+#[allow(clippy::too_many_arguments)]
+pub fn run_reconciliation_with_fx(
+    invoice: &InvoiceInput,
+    invoice_sha256: Option<&str>,
+    contract_versions: &[ContractVersionInput],
+    purchase_orders: &[PurchaseOrderInput],
+    existing_invoices: &[ExistingInvoiceSummary],
+    payments: &[PaymentInput],
+    severity_rules: &SeverityRules,
+    verified_fx_rates: &[VerifiedFxRateInput],
+) -> ReconciliationOutput {
     let mut stages: Vec<StageResult> = Vec::new();
     let mut findings: Vec<FindingOutput> = Vec::new();
     let mut line_matches: Vec<LineMatchDecision> = Vec::new();
     let mut requires_review = false;
+    let mut active_fx: Option<&VerifiedFxRateInput> = None;
 
     // STAGE A & B: Document Relationship Matching & Contract Version Resolution
     let (resolved_contract, match_status, resolution_note) =
@@ -87,48 +112,79 @@ pub fn run_reconciliation(
             });
 
             if !cv.currency.eq_ignore_ascii_case(&invoice.currency) {
-                contract_usable = false;
-                findings.push(FindingOutput {
-                    category: "CURRENCY_MISMATCH".into(),
-                    classification_type: "confirmed_rule_violation".into(),
-                    severity: severity_rules.currency_mismatch_severity.clone(),
-                    severity_rule_applied: "SEVERITY_RULE_CURRENCY_MISMATCH".into(),
-                    status: "open".into(),
-                    invoice_line_item_id: None,
-                    contract_id: Some(cv.contract_id),
-                    expected_value: None,
-                    actual_value: Some(invoice.stated_total),
-                    variance_amount: None,
-                    currency: Some(invoice.currency.clone()),
-                    rule_applied: "NO_UNVERIFIED_FX_CONVERSION".into(),
-                    explanation: format!(
-                        "Invoice currency '{}' does not match contract '{}' currency '{}'. No FX conversion applied because no verified exchange rate for {} is configured.",
-                        invoice.currency, cv.contract_number, cv.currency, invoice.invoice_date
-                    ),
-                    calculation_details: serde_json::json!({
-                        "contract_currency": cv.currency,
-                        "invoice_currency": invoice.currency,
-                        "fx_rate_available": false
-                    }),
-                    evidence_refs: vec![
-                        EvidenceRefOutput {
-                            document_id: invoice.document_id,
-                            evidence_role: "invoice_source".into(),
-                            page_number: Some(1),
-                            bounding_box: None,
-                            quoted_text: Some(format!("Currency: {}", invoice.currency)),
-                            source_location: Some("invoice:header:currency".into()),
-                        },
-                        EvidenceRefOutput {
-                            document_id: cv.document_id,
-                            evidence_role: "contract_source".into(),
-                            page_number: Some(1),
-                            bounding_box: None,
-                            quoted_text: Some(format!("Contract Currency: {}", cv.currency)),
-                            source_location: Some("contract:header:currency".into()),
-                        },
-                    ],
-                });
+                if let Some(fx) = verified_fx_rates.iter().find(|r| {
+                    r.effective_date == invoice.invoice_date
+                        && r.base_currency.eq_ignore_ascii_case(&cv.currency)
+                        && r.quote_currency.eq_ignore_ascii_case(&invoice.currency)
+                }) {
+                    active_fx = Some(fx);
+                    stages.push(StageResult {
+                        stage_code: "FX".into(),
+                        stage_name: "Verified FX Rate Conversion".into(),
+                        status: "pass".into(),
+                        invoice_line_item_id: None,
+                        contract_line_item_id: None,
+                        expected_value: Some(fx.rate),
+                        actual_value: Some(fx.rate),
+                        variance_amount: Some(Decimal::ZERO),
+                        variance_pct: Some(Decimal::ZERO),
+                        permitted_tolerance: Some(format!("EXACT_DATE:{}", fx.effective_date)),
+                        amount_outside_tolerance: Some(Decimal::ZERO),
+                        currency: Some(format!("{}->{}", cv.currency, invoice.currency)),
+                        rule_applied: "VERIFIED_FX_RATE_EXACT_DATE".into(),
+                        calculation_details: serde_json::json!({
+                            "fx_id": fx.id,
+                            "base_currency": cv.currency,
+                            "quote_currency": invoice.currency,
+                            "rate": fx.rate,
+                            "effective_date": fx.effective_date,
+                            "source": fx.source
+                        }),
+                    });
+                } else {
+                    contract_usable = false;
+                    findings.push(FindingOutput {
+                        category: "CURRENCY_MISMATCH".into(),
+                        classification_type: "confirmed_rule_violation".into(),
+                        severity: severity_rules.currency_mismatch_severity.clone(),
+                        severity_rule_applied: "SEVERITY_RULE_CURRENCY_MISMATCH".into(),
+                        status: "open".into(),
+                        invoice_line_item_id: None,
+                        contract_id: Some(cv.contract_id),
+                        expected_value: None,
+                        actual_value: Some(invoice.stated_total),
+                        variance_amount: None,
+                        currency: Some(invoice.currency.clone()),
+                        rule_applied: "NO_UNVERIFIED_FX_CONVERSION".into(),
+                        explanation: format!(
+                            "Invoice currency '{}' does not match contract '{}' currency '{}'. No FX conversion applied because no verified exchange rate for {} is configured.",
+                            invoice.currency, cv.contract_number, cv.currency, invoice.invoice_date
+                        ),
+                        calculation_details: serde_json::json!({
+                            "contract_currency": cv.currency,
+                            "invoice_currency": invoice.currency,
+                            "fx_rate_available": false
+                        }),
+                        evidence_refs: vec![
+                            EvidenceRefOutput {
+                                document_id: invoice.document_id,
+                                evidence_role: "invoice_source".into(),
+                                page_number: Some(1),
+                                bounding_box: None,
+                                quoted_text: Some(format!("Currency: {}", invoice.currency)),
+                                source_location: Some("invoice:header:currency".into()),
+                            },
+                            EvidenceRefOutput {
+                                document_id: cv.document_id,
+                                evidence_role: "contract_source".into(),
+                                page_number: Some(1),
+                                bounding_box: None,
+                                quoted_text: Some(format!("Contract Currency: {}", cv.currency)),
+                                source_location: Some("contract:header:currency".into()),
+                            },
+                        ],
+                    });
+                }
             }
         }
         (Some(cv), "contract_expired_or_not_effective") => {
@@ -589,10 +645,15 @@ pub fn run_reconciliation(
             let (ctr_unit, _) = normalize_unit(&ci.unit);
             let unit_mismatch = inv_unit != ctr_unit;
 
-            let unit_var = line.unit_price - ci.unit_price;
+            let expected_unit_price = match active_fx {
+                Some(fx) => round_for_currency(ci.unit_price * fx.rate, &invoice.currency),
+                None => ci.unit_price,
+            };
+
+            let unit_var = line.unit_price - expected_unit_price;
             let total_price_impact = round_for_currency(unit_var * line.quantity, &invoice.currency);
-            let var_pct = if ci.unit_price != Decimal::ZERO {
-                Some(((unit_var / ci.unit_price) * dec!(100)).round_dp(4))
+            let var_pct = if expected_unit_price != Decimal::ZERO {
+                Some(((unit_var / expected_unit_price) * dec!(100)).round_dp(4))
             } else {
                 None
             };
@@ -600,7 +661,7 @@ pub fn run_reconciliation(
             let (permitted_label, outside_tol, is_price_violation) =
                 match (cv.price_tolerance_pct, cv.price_tolerance_abs) {
                     (Some(pct), _) => {
-                        let allowed_unit = (ci.unit_price * (pct / dec!(100))).abs();
+                        let allowed_unit = (expected_unit_price * (pct / dec!(100))).abs();
                         let over_unit = (unit_var.abs() - allowed_unit).max(Decimal::ZERO);
                         (
                             format!("{}%", pct),
@@ -609,9 +670,13 @@ pub fn run_reconciliation(
                         )
                     }
                     (None, Some(abs_tol)) => {
-                        let over_unit = (unit_var.abs() - abs_tol.abs()).max(Decimal::ZERO);
+                        let effective_abs = match active_fx {
+                            Some(fx) => round_for_currency(abs_tol * fx.rate, &invoice.currency),
+                            None => abs_tol,
+                        };
+                        let over_unit = (unit_var.abs() - effective_abs.abs()).max(Decimal::ZERO);
                         (
-                            format!("{} {}", abs_tol, cv.currency),
+                            format!("{} {}", effective_abs, invoice.currency),
                             Some(round_for_currency(over_unit * line.quantity, &invoice.currency)),
                             over_unit > Decimal::ZERO,
                         )
@@ -638,7 +703,7 @@ pub fn run_reconciliation(
                 .into(),
                 invoice_line_item_id: Some(line.id),
                 contract_line_item_id: Some(ci.id),
-                expected_value: Some(ci.unit_price),
+                expected_value: Some(expected_unit_price),
                 actual_value: Some(line.unit_price),
                 variance_amount: Some(total_price_impact),
                 variance_pct: var_pct,
@@ -648,6 +713,9 @@ pub fn run_reconciliation(
                 rule_applied: "CONTRACT_UNIT_PRICE_CHECK".into(),
                 calculation_details: serde_json::json!({
                     "contract_unit_price": ci.unit_price,
+                    "contract_currency": cv.currency,
+                    "fx_adjusted_expected_unit_price": expected_unit_price,
+                    "fx_rate_applied": active_fx.map(|f| f.rate),
                     "invoice_unit_price": line.unit_price,
                     "unit_variance": unit_var,
                     "quantity": line.quantity,
@@ -672,17 +740,20 @@ pub fn run_reconciliation(
                     status: if line_needs_review { "requires_review" } else { "open" }.into(),
                     invoice_line_item_id: Some(line.id),
                     contract_id: Some(cv.contract_id),
-                    expected_value: Some(ci.unit_price),
+                    expected_value: Some(expected_unit_price),
                     actual_value: Some(line.unit_price),
                     variance_amount: Some(total_price_impact),
                     currency: Some(invoice.currency.clone()),
                     rule_applied: "CONTRACT_UNIT_PRICE_CHECK".into(),
                     explanation: format!(
                         "Line {} ('{}') billed unit price {} {} vs contract ({}) agreed price {} {} (unit variance: {}, total impact across qty {}: {} {}; tolerance policy: {}).",
-                        line.line_number, line.description, line.unit_price, invoice.currency, cv.version_label, ci.unit_price, cv.currency, unit_var, line.quantity, total_price_impact, invoice.currency, permitted_label
+                        line.line_number, line.description, line.unit_price, invoice.currency, cv.version_label, expected_unit_price, invoice.currency, unit_var, line.quantity, total_price_impact, invoice.currency, permitted_label
                     ),
                     calculation_details: serde_json::json!({
-                        "expected_unit_price": ci.unit_price,
+                        "expected_unit_price": expected_unit_price,
+                        "contract_unit_price": ci.unit_price,
+                        "contract_currency": cv.currency,
+                        "fx_rate_applied": active_fx.map(|f| f.rate),
                         "actual_unit_price": line.unit_price,
                         "quantity": line.quantity,
                         "variance_amount": total_price_impact,
