@@ -23,7 +23,7 @@
 - **Human-in-the-Loop** — Approve, reject, resolve, escalate, koreksi nilai, ubah klasifikasi, konfirmasi materialisasi & relasi. Output AI asli tidak pernah ditimpa.
 - **Laporan Audit Aman & Multi-Halaman** — Per invoice/kontrak/vendor, periodik, eksepsi, duplikat, pembayaran. Ekspor **CSV** (dengan sanitasi *formula injection* CWE-1236), **XLSX** multi-sheet, dan **PDF** multi-halaman dengan *word wrapping* penuh dan transliterasi karakter yang aman. Total antar mata uang **tidak pernah digabung** tanpa konversi terverifikasi.
 - **Keamanan Enterprise** — RBAC (`admin`, `reviewer`, `analyst`, `auditor`), Argon2, JWT pada cookie `HttpOnly` + `X-CSRF-Token` (tanpa penyimpanan token di `sessionStorage`), revokasi sesi & cek status aktif di DB (`user_sessions`), rate limiter terpisah untuk `/auth/login` dengan kapasitas terbatas & eviksi TTL, kredensial bootstrap terpisah per role, autentikasi worker `doc-intel` *fail-closed* (`hmac.compare_digest`), header `x-goog-api-key` untuk Gemini, verifikasi SHA-256 biner PostgreSQL, serta **perlindungan prompt injection** pada isi dokumen.
-- **Dashboard Enterprise Modular (14 Modul + Paginasi)** — Executive Overview, Document Processing Center + Evidence Viewer, Contract & Amendment Repository, Invoice Management & Workbench, Vendor Management, PO Matching, Payment Reconciliation, AI Agent Activity, **Anomaly Center** (terpisah), **Audit Findings** (dengan filter kategori/severity/status/klasifikasi), Human Review Queue, Audit Reports, Model & Provider Config, serta Settings Admin (manajemen user, editor JSON `system_settings`, rotasi kata sandi, dan audit log) dengan *lazy per-tab fetching* dan paginasi `limit`/`offset`.
+- **Dashboard Enterprise Modular (14 Modul + Paginasi + UX Modern)** — Executive Overview dengan **Visual Analytics** (distribusi severity, klasifikasi, dan kategori temuan), **Global Command Search (`Ctrl+K`)** untuk navigasi cepat lintas modul/temuan/invoice/vendor, **Dark / Light Theme Toggle**, Document Processing Center + Evidence Viewer, Contract & Amendment Repository, Invoice Management & Workbench, Vendor Management, PO Matching, Payment Reconciliation, AI Agent Activity, **Anomaly Center** (terpisah), **Audit Findings** (dengan *Quick Filter Presets* seperti *Critical Only* / *Pending Dual-Approval* serta ekspor langsung CSV/JSON tersanitasi CWE-1236), Human Review Queue, Audit Reports, Model & Provider Config, serta Settings Admin (manajemen user, editor JSON `system_settings`, rotasi kata sandi, dan audit log) dengan *lazy per-tab fetching* dan paginasi `limit`/`offset`.
 
 ---
 
@@ -105,7 +105,7 @@ Buka **http://127.0.0.1:14300**.
 cd backend; cargo clippy --all-targets -- -D warnings
 cd backend; cargo test --test comprehensive_tests                  # 15 tes unit & keamanan Rust
 .\doc-intel\.venv\Scripts\python.exe -m pytest doc-intel\tests -v  # 12 tes Python doc-intel
-cd frontend; npm run typecheck; npm test; npm run build            # tsc, 6 tes Vitest, build Next.js 15.5.29
+cd frontend; npm run typecheck; npm test; npm run build            # tsc, 8 tes Vitest, build Next.js 15.5.29
 cd frontend; npm run test:e2e                                      # tes E2E browser Playwright
 .\doc-intel\.venv\Scripts\python.exe scripts\verify_e2e.py           # cek E2E live stack lengkap
 ```
