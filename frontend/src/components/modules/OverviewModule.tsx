@@ -1,8 +1,13 @@
 "use client";
 
 import React from "react";
-import { Sparkles } from "lucide-react";
+import { Sparkles, BarChart3, ShieldAlert } from "lucide-react";
 import { api, formatMoney, UserSession } from "@/lib/api";
+import {
+  computeCategoryBreakdown,
+  computeClassificationSummary,
+  computeSeverityBreakdown,
+} from "@/lib/analytics";
 import { StatusBadge } from "../StatusBadge";
 import { EmptyBox, KpiCard } from "./SharedUi";
 
@@ -20,6 +25,16 @@ export function OverviewModule({
   setBanner: (b: { type: "ok" | "err"; text: string } | null) => void;
 }) {
   const canReview = user.role === "admin" || user.role === "reviewer";
+  const severityBuckets = computeSeverityBreakdown(findings);
+  const categoryBuckets = computeCategoryBreakdown(findings, 6);
+  const classSummary = computeClassificationSummary(overview);
+
+  const severityBarColor: Record<string, string> = {
+    critical: "bg-rose-500",
+    high: "bg-orange-500",
+    medium: "bg-amber-400",
+    low: "bg-sky-400",
+  };
 
   const handleLoadSyntheticFixtures = async () => {
     if (!confirm("Load clearly labeled [SYNTHETIC TEST FIXTURE] records into PostgreSQL?")) return;
@@ -77,6 +92,109 @@ export function OverviewModule({
           accent="text-amber-300"
           sub={`${overview?.counts?.unmatched_payments ?? 0} unmatched payments • ${overview?.documents?.prompt_injection_flagged ?? 0} injection flags`}
         />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+                <ShieldAlert className="h-4 w-4 text-rose-400" />
+                Finding Severity &amp; Classification Mix
+              </h3>
+              <p className="text-xs text-slate-400">
+                Computed directly from live audit records (no synthetic extrapolation).
+              </p>
+            </div>
+            <span className="rounded-full border border-slate-700 bg-slate-950 px-2.5 py-0.5 font-mono text-[11px] text-slate-300">
+              {findings.length} recent
+            </span>
+          </div>
+
+          {classSummary.total > 0 && (
+            <div className="space-y-1.5">
+              <div className="flex justify-between text-[11px] text-slate-400">
+                <span>Confirmed ({classSummary.confirmed})</span>
+                <span>Potential ({classSummary.potential})</span>
+                <span>Unresolved ({classSummary.unresolved})</span>
+              </div>
+              <div className="flex h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
+                <div
+                  className="bg-rose-500 transition-all"
+                  style={{ width: `${classSummary.confirmedPct}%` }}
+                  title={`Confirmed: ${classSummary.confirmedPct}%`}
+                />
+                <div
+                  className="bg-amber-400 transition-all"
+                  style={{ width: `${classSummary.potentialPct}%` }}
+                  title={`Potential: ${classSummary.potentialPct}%`}
+                />
+                <div
+                  className="bg-indigo-400 transition-all"
+                  style={{ width: `${classSummary.unresolvedPct}%` }}
+                  title={`Unresolved: ${classSummary.unresolvedPct}%`}
+                />
+              </div>
+            </div>
+          )}
+
+          {findings.length === 0 ? (
+            <EmptyBox text="No findings available for severity analytics yet." />
+          ) : (
+            <div className="space-y-2.5">
+              {severityBuckets.map((b) => (
+                <div key={b.severity} className="space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-mono uppercase text-slate-300">{b.severity}</span>
+                    <span className="font-mono tabular-nums text-slate-400">
+                      {b.count} ({b.pct}%)
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all ${severityBarColor[b.severity]}`}
+                      style={{ width: `${b.pct}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-900 p-5 space-y-4">
+          <div>
+            <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-100">
+              <BarChart3 className="h-4 w-4 text-indigo-400" />
+              Top Audit Finding Categories
+            </h3>
+            <p className="text-xs text-slate-400">
+              Frequency distribution of deterministic rule triggers across recent findings.
+            </p>
+          </div>
+          {categoryBuckets.length === 0 ? (
+            <EmptyBox text="No categorized audit findings recorded yet." />
+          ) : (
+            <div className="space-y-2.5">
+              {categoryBuckets.map((c) => (
+                <div key={c.category} className="space-y-1">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="truncate font-mono text-slate-200">{c.category}</span>
+                    <span className="shrink-0 font-mono tabular-nums text-indigo-300">
+                      {c.count} ({c.pct}%)
+                    </span>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className="h-full rounded-full bg-indigo-500 transition-all"
+                      style={{ width: `${c.pct}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       <div className="rounded-xl border border-slate-800 bg-slate-900 p-5">
