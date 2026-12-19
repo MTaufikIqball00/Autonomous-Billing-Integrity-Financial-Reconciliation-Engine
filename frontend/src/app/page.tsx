@@ -23,12 +23,16 @@ import {
   ShieldCheck,
   KeyRound,
   Sparkles,
+  Search,
+  Sun,
+  Moon,
 } from "lucide-react";
 import { api, buildPaginationQuery, PaginationMeta, UserSession } from "@/lib/api";
 import { DEMO_USER } from "@/lib/demoData";
 import { DashboardModules, FindingsFilters } from "@/components/DashboardModules";
 import { DocumentViewerModal } from "@/components/DocumentViewerModal";
 import { ReconciliationWorkbench } from "@/components/ReconciliationWorkbench";
+import { CommandPalette } from "@/components/CommandPalette";
 
 const PAGE_SIZE = 25;
 
@@ -61,6 +65,8 @@ export default function HomePage() {
 
   const [activeTab, setActiveTab] = useState("overview");
   const [mobileMenu, setMobileMenu] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [loading, setLoading] = useState(false);
   const [banner, setBanner] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [health, setHealth] = useState<any>(null);
@@ -281,6 +287,21 @@ export default function HomePage() {
       fetchTabData();
     }
   }, [user, fetchTabData]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandOpen((open) => !open);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -542,14 +563,42 @@ export default function HomePage() {
               )}
             </div>
           </div>
-          <button
-            onClick={fetchTabData}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-            Refresh
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCommandOpen(true)}
+              aria-label="Open command search"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-slate-100"
+            >
+              <Search className="h-3.5 w-3.5 text-indigo-400" />
+              <span className="hidden sm:inline">Search...</span>
+              <kbd className="hidden rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
+                Ctrl+K
+              </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+              aria-label="Toggle color theme"
+              title={theme === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode"}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              {theme === "dark" ? (
+                <Sun className="h-3.5 w-3.5 text-amber-300" />
+              ) : (
+                <Moon className="h-3.5 w-3.5 text-indigo-400" />
+              )}
+              <span className="hidden md:inline">{theme === "dark" ? "Light" : "Dark"}</span>
+            </button>
+            <button
+              onClick={fetchTabData}
+              disabled={loading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              Refresh
+            </button>
+          </div>
         </header>
 
         <main className="flex-1 p-4 lg:p-6">
@@ -692,6 +741,27 @@ export default function HomePage() {
           onReconciled={fetchTabData}
         />
       )}
+
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        navItems={NAV_ITEMS.map(({ id, label }) => ({ id, label }))}
+        findings={findings}
+        invoices={invoices}
+        vendors={vendors}
+        onSelectTab={(tabId) => setActiveTab(tabId)}
+        onSelectFindingCategory={(category) => {
+          setFindingsFilters({
+            category,
+            severity: "",
+            status: "",
+            classification_type: "",
+          });
+          setOffsets((prev) => ({ ...prev, findings: 0 }));
+          setActiveTab("findings");
+        }}
+        onOpenInvoice={(invId) => setWorkbenchInvId(invId)}
+      />
     </div>
   );
 }

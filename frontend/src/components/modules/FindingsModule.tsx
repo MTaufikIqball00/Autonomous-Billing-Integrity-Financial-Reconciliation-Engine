@@ -1,7 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
+import { Download, RotateCcw } from "lucide-react";
 import { api, formatMoney, PaginationMeta } from "@/lib/api";
+import { findingsToCsv, triggerTextDownload } from "@/lib/exportUtils";
 import { StatusBadge } from "../StatusBadge";
 import { EmptyBox, PaginationBar } from "./SharedUi";
 
@@ -33,13 +35,119 @@ export function FindingsModule({
     }
   };
 
+  const handleExportFindings = (format: "csv" | "json") => {
+    if (findings.length === 0) {
+      setBanner({ type: "err", text: "No findings in the current filtered view to export." });
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === "csv") {
+      triggerTextDownload(
+        `abifr-findings-${stamp}.csv`,
+        findingsToCsv(findings),
+        "text/csv;charset=utf-8"
+      );
+    } else {
+      triggerTextDownload(
+        `abifr-findings-${stamp}.json`,
+        JSON.stringify({ exported_at: new Date().toISOString(), count: findings.length, findings }, null, 2),
+        "application/json;charset=utf-8"
+      );
+    }
+    setBanner({
+      type: "ok",
+      text: `Exported ${findings.length} filtered finding(s) as ${format.toUpperCase()}.`,
+    });
+  };
+
+  const hasActiveFilter = Boolean(
+    filters.category || filters.severity || filters.status || filters.classification_type
+  );
+
+  const presets = [
+    {
+      label: "All Findings",
+      active: !hasActiveFilter,
+      next: { category: "", severity: "", status: "", classification_type: "" },
+    },
+    {
+      label: "Critical Only",
+      active: filters.severity === "critical" && !filters.category && !filters.status && !filters.classification_type,
+      next: { category: "", severity: "critical", status: "", classification_type: "" },
+    },
+    {
+      label: "Confirmed Violations",
+      active: filters.classification_type === "confirmed_rule_violation" && !filters.severity && !filters.status && !filters.category,
+      next: { category: "", severity: "", status: "", classification_type: "confirmed_rule_violation" },
+    },
+    {
+      label: "Pending Dual-Approval",
+      active: filters.status === "pending_second_approval",
+      next: { category: "", severity: "", status: "pending_second_approval", classification_type: "" },
+    },
+    {
+      label: "Needs Review",
+      active: filters.status === "requires_review",
+      next: { category: "", severity: "", status: "requires_review", classification_type: "" },
+    },
+  ];
+
   return (
     <div className="space-y-5">
-      <div>
-        <h2 className="text-xl font-semibold text-slate-100">Evidence-Backed Audit Findings</h2>
-        <p className="text-xs text-slate-400">
-          Complete auditable ledger distinguishing confirmed rule violations from unresolved or potential anomalies, with traceable document evidence.
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 className="text-xl font-semibold text-slate-100">Evidence-Backed Audit Findings</h2>
+          <p className="text-xs text-slate-400">
+            Complete auditable ledger distinguishing confirmed rule violations from unresolved or potential anomalies, with traceable document evidence.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => handleExportFindings("csv")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          >
+            <Download className="h-3.5 w-3.5 text-indigo-400" />
+            Export Filtered CSV
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExportFindings("json")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-400" />
+            Export Filtered JSON
+          </button>
+        </div>
+      </div>
+
+      {/* Quick Filter Presets */}
+      <div className="flex flex-wrap items-center gap-2">
+        {presets.map((p) => (
+          <button
+            key={p.label}
+            type="button"
+            onClick={() => onFilterChange(p.next)}
+            className={`rounded-full border px-3 py-1 text-xs font-medium transition ${
+              p.active
+                ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                : "border-slate-800 bg-slate-900 text-slate-300 hover:border-slate-700 hover:bg-slate-800"
+            }`}
+          >
+            {p.label}
+          </button>
+        ))}
+        {hasActiveFilter && (
+          <button
+            type="button"
+            onClick={() =>
+              onFilterChange({ category: "", severity: "", status: "", classification_type: "" })
+            }
+            className="inline-flex items-center gap-1 rounded-full border border-slate-700 px-2.5 py-1 text-xs text-slate-400 hover:text-slate-100"
+          >
+            <RotateCcw className="h-3 w-3" /> Reset
+          </button>
+        )}
       </div>
 
       {/* Filter Toolbar */}
@@ -90,6 +198,7 @@ export function FindingsModule({
           <option value="">All Statuses</option>
           <option value="open">open</option>
           <option value="requires_review">requires_review</option>
+          <option value="pending_second_approval">pending_second_approval</option>
           <option value="approved">approved</option>
           <option value="resolved">resolved</option>
           <option value="rejected">rejected</option>

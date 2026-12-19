@@ -8,6 +8,12 @@ import {
   buildPaginationQuery,
   isPotentialAnomaly,
 } from "../lib/api";
+import {
+  computeCategoryBreakdown,
+  computeClassificationSummary,
+  computeSeverityBreakdown,
+} from "../lib/analytics";
+import { findingsToCsv, sanitizeCsvCell } from "../lib/exportUtils";
 
 describe("ABIFR Frontend Financial Formatting, Pagination & Cookie Security", () => {
   it("formats currency-tagged amounts without fabricating or altering precision", () => {
@@ -62,5 +68,66 @@ describe("ABIFR Frontend Financial Formatting, Pagination & Cookie Security", ()
     } finally {
       api.setDemoMode(false);
     }
+  });
+
+  it("computes severity, category, and classification analytics deterministically without fabrication", () => {
+    const sample = [
+      { severity: "critical", category: "CONTRACT_PRICE_MISMATCH" },
+      { severity: "high", category: "CONTRACT_PRICE_MISMATCH" },
+      { severity: "medium", category: "TAX_MISMATCH" },
+      { severity: "low", category: "EXTRACTION_UNCERTAIN" },
+    ];
+    const sev = computeSeverityBreakdown(sample);
+    expect(sev.map((s) => [s.severity, s.count, s.pct])).toEqual([
+      ["critical", 1, 25],
+      ["high", 1, 25],
+      ["medium", 1, 25],
+      ["low", 1, 25],
+    ]);
+
+    const cats = computeCategoryBreakdown(sample, 2);
+    expect(cats).toEqual([
+      { category: "CONTRACT_PRICE_MISMATCH", count: 2, pct: 50 },
+      { category: "EXTRACTION_UNCERTAIN", count: 1, pct: 25 },
+    ]);
+
+    const cls = computeClassificationSummary({
+      findings: { confirmed: 3, potential: 1, unresolved: 0 },
+    });
+    expect(cls).toEqual({
+      total: 4,
+      confirmed: 3,
+      potential: 1,
+      unresolved: 0,
+      confirmedPct: 75,
+      potentialPct: 25,
+      unresolvedPct: 0,
+    });
+  });
+
+  it("sanitizes CSV formula injection characters (CWE-1236) and exports filtered findings safely", () => {
+    expect(sanitizeCsvCell("=CMD|' /C calc'!A0")).toBe("'=CMD|' /C calc'!A0");
+    expect(sanitizeCsvCell("+SUM(A1:A2)")).toBe("'+SUM(A1:A2)");
+    expect(sanitizeCsvCell("-10+20")).toBe("'-10+20");
+    expect(sanitizeCsvCell("@HYPERLINK(1)")).toBe("'@HYPERLINK(1)");
+    expect(sanitizeCsvCell('Vendor, "Inc"')).toBe('"Vendor, ""Inc"""');
+
+    const csv = findingsToCsv([
+      {
+        id: "f-1",
+        category: "CONTRACT_PRICE_MISMATCH",
+        classification_type: "confirmed_rule_violation",
+        severity: "critical",
+        vendor_name: "=EVIL()",
+        invoice_number: "INV-100",
+        currency: "USD",
+        variance_amount: "250.00",
+        reviewer_status: "pending_second_approval",
+        rule_applied: "PRICE_CHECK",
+      },
+    ]);
+    expect(csv).toContain("id,category,classification_type");
+    expect(csv).toContain("'=EVIL()");
+    expect(csv).toContain("pending_second_approval");
   });
 });
